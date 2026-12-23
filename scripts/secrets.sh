@@ -27,16 +27,16 @@ if [[ "$command" != lock ]]; then
   [[ -f "$source_dir/key.txt.age" && -f "$source_dir/age-recipients.txt" ]] || die 'The source age key or recipients file is missing.'
 fi
 
-if [[ "$command" == lock && ! -d "$cache_dir" ]]; then
-  printf 'dotfiles: already locked.\n'
-  exit
-fi
+[[ ! -L "$cache_dir" ]] || die 'Refusing a symlinked chezmoi cache directory.'
 mkdir -p "$cache_dir"
 lock="$cache_dir/.age-operation"
-mkdir "$lock" 2>/dev/null || die 'An age operation is already running; check before removing .age-operation.'
+# shellcheck disable=SC2154 # Set by the lock launcher before exec.
+if [[ "${DOTFILES_AGE_LOCK_PID:-}" != "$$" ]]; then
+  exec python3 "$root/scripts/age_lock.py" "$cache_dir" "$source_dir" /bin/bash "$0" "$command" "$@"
+fi
 scratch=
+publication=
 cache_stage=
-cache_stage_dir=
 rollback=()
 backups=()
 committed=false
@@ -51,15 +51,14 @@ cleanup() {
     done
   fi
   if [[ "$failed" == true ]]; then
-    printf 'dotfiles: rollback incomplete; recovery files retained in %s.\n' "$scratch" >&2
-    # Recovery files are ciphertext only.
-    [[ -z "$scratch" ]] || rm -rf "$scratch/plain"
+    printf 'dotfiles: rollback incomplete; ciphertext recovery files retained in %s.\n' "$publication" >&2
     result=1
-  else
-    [[ -z "$scratch" ]] || rm -rf "$scratch"
+  elif [[ -n "$publication" ]]; then
+    rm -rf "$publication"
   fi
+  [[ -z "$scratch" ]] || rm -rf "$scratch"
   [[ -z "$cache_stage" ]] || rm -f "$cache_stage"
-  [[ -z "$cache_stage_dir" ]] || rmdir "$cache_stage_dir"
+  rm -f "$lock/owner"
   rmdir "$lock"
   exit "$result"
 }
@@ -90,11 +89,7 @@ cache_candidate() {
 
 matches_sources() {
   local key="$1" source
-  age::valid_identity "$key" || return 1
-  # The probe also checks the recipient on a source tree with no encrypted files.
-  printf 'dotfiles identity check' |
-    age -R "$source_dir/age-recipients.txt" 2>/dev/null |
-    age -d -i "$key" >/dev/null 2>&1 || return 1
+  age::cached "$key" "$source_dir/age-recipients.txt" || return 1
   age::sources "$source_dir" |
     while IFS= read -r -d '' source; do
       age -d -i "$key" "$source" >/dev/null 2>&1 || return 1
@@ -121,14 +116,17 @@ if [[ "$command" == unlock ]]; then
     matches_sources "$cache_stage" || die 'The unlocked identity does not match every encrypted source.'
     mv -f "$cache_stage" "$identity"
   fi
+  rm -f "$lock/owner"
   rmdir "$lock"
+  exec 9<&-
   trap - EXIT HUP INT TERM
   exec "$root/scripts/chez.sh" apply
 fi
 
 tty_required
-scratch=$(age::private_dir "$source_dir" rekey) || die 'Could not create a private rotation directory.'
-mkdir "$scratch/plain" "$scratch/new" "$scratch/old"
+scratch=$(age::private_dir "$cache_dir" rekey-identity) || die 'Could not create a private rotation directory.'
+publication=$(age::private_dir "$source_dir" rekey) || die 'Could not stage the public repository files.'
+mkdir "$scratch/plain" "$scratch/new" "$publication/new" "$publication/old"
 command -v age-keygen >/dev/null || die 'Install age-keygen from age 1.3 or later.'
 age-keygen -pq -o "$scratch/plain/identity" 2>/dev/null || die 'Could not generate a post-quantum age identity.'
 age-keygen -y -o "$scratch/new/recipients" "$scratch/plain/identity"
@@ -162,9 +160,7 @@ for target in "$@"; do
 done
 
 old_available=false
-if age::valid_identity "$identity" &&
-   printf 'dotfiles identity check' | age -R "$source_dir/age-recipients.txt" 2>/dev/null |
-     age -d -i "$identity" >/dev/null 2>&1; then
+if age::cached "$identity" "$source_dir/age-recipients.txt"; then
   old_available=true
 fi
 n=${#sources[@]}
@@ -186,18 +182,17 @@ sources+=("$source_dir/key.txt.age" "$source_dir/age-recipients.txt")
 mv "$scratch/new/key" "$scratch/new/$n"
 mv "$scratch/new/recipients" "$scratch/new/$((n + 1))"
 for ((i=0; i<n+2; i++)); do
-  cp -p "${sources[i]}" "$scratch/old/$i"
-  # Replacement source files contain only ciphertext or a public recipient.
-  chmod 644 "$scratch/new/$i"
+  cp -p "${sources[i]}" "$publication/old/$i"
+  cp "$scratch/new/$i" "$publication/new/$i"
+  chmod 644 "$publication/new/$i"
 done
-cache_stage_dir=$(age::private_dir "$cache_dir" rekey-identity) || die 'Could not reserve a private identity directory.'
-cache_stage="$cache_stage_dir/identity"
+cache_stage="$scratch/identity"
 cat "$scratch/plain/identity" > "$cache_stage"
 rm -rf "$scratch/plain"
 for ((i=0; i<n+2; i++)); do
   rollback+=("${sources[i]}")
-  backups+=("$scratch/old/$i")
-  mv -f "$scratch/new/$i" "${sources[i]}"
+  backups+=("$publication/old/$i")
+  mv -f "$publication/new/$i" "${sources[i]}"
 done
 # Ignore catchable signals during the final atomic identity publication; either
 # the rename fails and sources roll back, or the entire new set is installed.

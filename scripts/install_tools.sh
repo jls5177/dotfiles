@@ -20,8 +20,8 @@ case "${host_os}" in
 esac
 
 if [[ "${host_os}" == linux && "$(util::linux_distro)" == arch ]]; then
-    if ! util::is_available chezmoi || ! util::is_available age; then
-        util::run_privileged pacman -S --needed --noconfirm age chezmoi ||
+    if ! util::is_available chezmoi || ! util::is_available age || ! util::is_available python3; then
+        util::run_privileged pacman -S --needed --noconfirm age chezmoi python ||
             log::error_exit "Native installation failed. If the database is stale, run 'sudo pacman -Syu' and retry."
     fi
     exit 0
@@ -33,6 +33,9 @@ if util::is_available brew; then
 else
     ansi --green "Homebrew not installed. Installing..."
     util::install_homebrew "$(util::homebrew_prefix)"
+fi
+if ! util::is_available python3; then
+    brew install python
 fi
 
 if [[ "${host_os}" == darwin ]]; then

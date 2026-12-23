@@ -50,8 +50,10 @@ scripts/git-credential-azdo-lab
 .config/fish/conf.d/40-microsoft.fish
 {{- end }}
 
-{{- if ne (includeTemplate "ssh-ready" .) "true" }}
-.ssh/config
+{{- if not (has .chezmoi.command (list "cat" "source-path")) }}
+  {{- if lstat (joinPath .chezmoi.destDir ".config" "rclone" "rclone.conf") }}
+.config/rclone/rclone.conf
+  {{- end }}
 {{- end }}
 {{- $ssh := lstat (joinPath .chezmoi.destDir ".ssh") }}
 {{- if and $ssh (ne $ssh.type "dir") }}

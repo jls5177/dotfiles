@@ -12,6 +12,7 @@ shift
 
 case "${DOTFILES_SHELL:-zsh}" in zsh|fish) ;; *) fail 'DOTFILES_SHELL must be zsh or fish.' ;; esac
 case "${DOTFILES_WORK:-0}" in 0|1) ;; *) fail 'DOTFILES_WORK must be 1 or 0.' ;; esac
+case "${DOTFILES_MINIMAL:-0}" in 0|1) ;; *) fail 'DOTFILES_MINIMAL must be 1 or 0.' ;; esac
 
 base=(--source "$SRC_DIR" --config "$CFG_FILE" --debug=false --verbose=false)
 [[ -z "${DST_DIR:-}" ]] || base+=(--destination "$DST_DIR")
@@ -30,7 +31,10 @@ run() {
 
 exclude=
 keep=()
-add_exclude() { exclude="${exclude:+$exclude,}$1"; }
+add_exclude() {
+  if [[ "$exclude" == none ]]; then exclude=; fi
+  [[ "$1" == none || ",$exclude," == *,"$1",* ]] || exclude="${exclude:+$exclude,}$1"
+}
 while (( $# )); do
   case "$1" in
     --exclude|-x) [[ $# -ge 2 && -n "$2" ]] || fail 'Missing --exclude value.'; add_exclude "$2"; shift ;;
@@ -74,9 +78,9 @@ init_config() {
   (umask 077; run init --config-path "$CFG_FILE" --data=true "$@")
 }
 
-unlocked=false
-if age::valid_identity "$HOME/.config/chezmoi/age-identity.txt"; then
-  unlocked=true
+export DOTFILES_UNLOCKED=false
+if age::cached "$HOME/.config/chezmoi/age-identity.txt" "$SRC_DIR/home/age-recipients.txt"; then
+  DOTFILES_UNLOCKED=true
 else
   printf 'dotfiles: encrypted files skipped; run make unlock.\n' >&2
 fi
@@ -84,12 +88,15 @@ fi
 args=()
 (( ${#keep[@]} == 0 )) || args=("${keep[@]}")
 if [[ "$cmd" == init ]]; then
-  [[ "$unlocked" == true ]] || add_exclude encrypted
+  [[ "$DOTFILES_UNLOCKED" == true ]] || add_exclude encrypted
   [[ -z "$exclude" ]] || args+=(--exclude "$exclude")
   if [[ "${ASK:-0}" != 1 ]]; then
     args+=(--no-tty --error-on-conflict)
   fi
-  init_config "${args[@]}"
+  for option in ${args[@]+"${args[@]}"}; do
+    case "$option" in --apply|-a) fail 'Initialize first, then use make apply.' ;; esac
+  done
+  init_config ${args[@]+"${args[@]}"}
   exit
 fi
 
@@ -100,59 +107,49 @@ if [[ ! -f "$CFG_FILE" ]]; then
     init_config --no-tty
   fi
 elif [[ -z "$schema" && "${DRYRUN:-false}" != true ]]; then
-  ASK=0 DOTFILES_SHELL='' DOTFILES_WORK='' DOTFILES_MINIMAL='' init_config --no-tty
+  ASK=0 init_config --no-tty
 fi
 
 case "$cmd" in
-  apply|diff|status|verify|managed)
-    [[ "$unlocked" == true ]] || add_exclude encrypted
+  apply)
+    if [[ "${DRYRUN:-false}" == true ]]; then
+      [[ ",$exclude," == *,encrypted,* ]] || add_exclude encrypted
+      run apply --exclude "$exclude" ${args[@]+"${args[@]}"}
+    else
+      exec python3 "$SCRIPTS_ROOT/chez_apply.py" "$exclude" "${DST_DIR:-$HOME}" \
+        "${#base[@]}" "${base[@]}" ${args[@]+"${args[@]}"}
+    fi ;;
+  diff|status|verify|managed)
+    [[ "$DOTFILES_UNLOCKED" == true ]] || add_exclude encrypted
+    [[ "$cmd" != verify ]] || add_exclude scripts
     public_exclude="$exclude"
-    if [[ "$cmd" == diff && "$unlocked" == true && ",$exclude," != *,encrypted,* ]]; then
+    if [[ "$cmd" == diff ]]; then
+      # `--` is allowed for paths; never append flags after it.
       add_exclude encrypted
-    fi
-    [[ -z "$exclude" ]] || args+=(--exclude "$exclude")
-    args+=(--no-tty)
-    case "$cmd" in
-      apply)
-        args+=(--error-on-conflict)
-        if [[ "${DRYRUN:-false}" != true ]] &&
-           [[ -e "${DST_DIR:-$HOME}/.ssh/config" || -L "${DST_DIR:-$HOME}/.ssh/config" ||
-              -L "${DST_DIR:-$HOME}/.ssh" ]]; then
-          if ! ssh_config_ready=$(chezmoi "${base[@]}" execute-template '{{ includeTemplate "ssh-ready" . }}') ||
-             [[ "$ssh_config_ready" != true ]]; then
-            printf 'dotfiles: keeping existing SSH config; preview make ssh-migrate, then use SSH_MIGRATE_ARGS=--apply.\n' >&2
-          fi
-        fi ;;
-      diff) args+=(--no-pager) ;;
-      *) ;;
-    esac
-    if ! run "$cmd" "${args[@]}"; then
-      if [[ "$cmd" == apply ]]; then
-        printf 'dotfiles: apply stopped; inspect make diff before resolving conflicts or retrying.\n' >&2
+      run diff --no-tty --no-pager --exclude "$exclude" ${args[@]+"${args[@]}"}
+      if [[ "$DOTFILES_UNLOCKED" == true && ",$public_exclude," != *,encrypted,* ]]; then
+        private_flags=(--no-tty)
+        [[ -z "$public_exclude" ]] || private_flags+=(--exclude "$public_exclude")
+        private_flags+=(--include encrypted)
+        run status "${private_flags[@]}" ${args[@]+"${args[@]}"}
       fi
-      exit 1
-    fi
-    if [[ "$cmd" == diff && "$unlocked" == true && ",$public_exclude," != *,encrypted,* ]]; then
-      args=()
-      (( ${#keep[@]} == 0 )) || args=("${keep[@]}")
-      [[ -z "$public_exclude" ]] || args+=(--exclude "$public_exclude")
-      run status "${args[@]}" --include encrypted --no-tty
+    else
+      flags=(--no-tty)
+      [[ -z "$exclude" ]] || flags+=(--exclude "$exclude")
+      run "$cmd" "${flags[@]}" ${args[@]+"${args[@]}"}
     fi ;;
   cat)
     [[ -z "$exclude" ]] || fail 'cat does not support --exclude.'
     (( ${#args[@]} != 0 )) || fail 'Specify at least one target for cat.'
     targets=()
-    for target in "${args[@]}"; do
+    for target in ${args[@]+"${args[@]}"}; do
       [[ "$target" != -* ]] || fail 'cat accepts destination paths only.'
       if [[ "$target" != /* ]]; then
         target="${DST_DIR:-$HOME}/${target#./}"
       fi
-      if [[ "$unlocked" == false && "${DRYRUN:-false}" != true ]]; then
+      if [[ "$DOTFILES_UNLOCKED" == false && "${DRYRUN:-false}" != true ]]; then
         path=$(chezmoi "${base[@]}" source-path -- "$target")
-        name="${path##*/}"
-        if [[ "$name" == encrypted_*.age ]]; then
-          continue
-        fi
+        age::is_source "$path" && continue
       fi
       targets+=("$target")
     done
@@ -161,6 +158,6 @@ case "$cmd" in
     fi ;;
   add)
     # Encryption needs only the public recipients file.
-    run add --no-tty --error-on-conflict "${args[@]}" ;;
+    run add --no-tty --error-on-conflict ${args[@]+"${args[@]}"} ;;
   *) fail "Unsupported wrapper command: $cmd. Use raw chezmoi for advanced commands." ;;
 esac

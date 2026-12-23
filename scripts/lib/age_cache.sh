@@ -31,7 +31,22 @@ age::require_version() {
 }
 
 age::sources() {
-  find "$1" -type f -name 'encrypted_*.age' -print0
+  find "$1" -type d -name '.rekey.*' -prune -o -type f \
+    \( -name 'encrypted_*.age' -o -name 'create_encrypted_*.age' -o -name 'modify_encrypted_*.age' \) -print0
+}
+
+age::is_source() {
+  case "${1##*/}" in
+    encrypted_*.age|create_encrypted_*.age|modify_encrypted_*.age) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+age::cached() {
+  local recipient
+  age::valid_identity "$1" || return 1
+  recipient=$(age-keygen -y "$1" 2>/dev/null) || return 1
+  [[ -n "$recipient" ]] && grep -Fqx -- "$recipient" "$2"
 }
 
 age::private_dir() {

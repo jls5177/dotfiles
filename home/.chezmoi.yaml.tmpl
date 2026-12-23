@@ -1,7 +1,7 @@
 {{- $state := get . "config_state" | default dict -}}
 {{- $minimal := get $state "minimal" | default false -}}
-{{- if eq (env "DOTFILES_MINIMAL") "1" -}}
-  {{- $minimal = true -}}
+{{- if has (env "DOTFILES_MINIMAL") (list "0" "1") -}}
+  {{- $minimal = eq (env "DOTFILES_MINIMAL") "1" -}}
 {{- end -}}
 {{- $headless := not stdinIsATTY -}}
 {{- if hasKey $state "headless" -}}

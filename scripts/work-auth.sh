@@ -31,14 +31,13 @@ if ! type -P git-credential-azdo >/dev/null; then
   type -P git-credential-azdo >/dev/null || die 'The lab tools sync did not install git-credential-azdo.'
 fi
 
-command -v vault >/dev/null || die 'Install the Vault CLI, then rerun make work-auth.'
-vault token lookup </dev/null >/dev/null 2>&1 || die 'Vault login is not valid; run vault login in your Terminal, then rerun make work-auth.'
 [[ -n "${AZDO_TEST_PATH:-}" && "$AZDO_TEST_PATH" != *$'\r'* ]] ||
   die 'Set AZDO_TEST_PATH in vault.env to a dev.azure.com repository path.'
 if ! printf 'protocol=https\nhost=dev.azure.com\npath=%s\n\n' "$AZDO_TEST_PATH" |
     GIT_TERMINAL_PROMPT=0 bash "$root/home/scripts/executable_git-credential-azdo-lab" get 2>/dev/null |
     awk '/^password=./ { found = 1 } END { exit !found }'; then
-  die 'The helper did not return a credential; check Vault access for AZDO_TEST_PATH and retry.'
+  printf 'git-credential-azdo-lab: The helper did not return a credential. It keeps its own Vault sign-in; run:\n  VAULT_ADDR=%q VAULT_CACERT=%q git-credential-azdo vault-login\nThen rerun make work-auth.\n' "$VAULT_ADDR" "$VAULT_CACERT" >&2
+  exit 1
 fi
 
 mkdir -p "$HOME/.config/dotfiles"

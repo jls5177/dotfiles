@@ -16,7 +16,7 @@ class Profiles(Isolated):
                      "dot_gitconfig.work.tmpl", "private_dot_ssh"):
             source = ROOT / "home" / name
             if source.is_dir():
-                shutil.copytree(source, self.source / name)
+                shutil.copytree(source, self.source / name, ignore=shutil.ignore_patterns("*encrypted_*"))
             else:
                 shutil.copy2(source, self.source / name)
         (self.source / "scripts").mkdir()
@@ -257,17 +257,16 @@ printf 'ssh-ed25519 PUBLIC %s\\n' "$comment" > "$2.pub"
         env_file.write_text(f"VAULT_ADDR=https://vault.example.invalid\nVAULT_CACERT={ca}\n"
                             "AZDO_TEST_PATH=example/project/_git/repo\n")
         self.stub("mise", "exit 99")
+        self.stub("git-credential-azdo", "echo synthetic-not-for-logs >&2; exit 1")
+        marker = env_file.parent / "work-auth.ready"
+        result = self.command(BASH, script, check=False)
+        self.assertIn("git-credential-azdo vault-login", result.stderr)
+        self.assertNotIn("synthetic-not-for-logs", result.stdout + result.stderr)
+        self.assertFalse(marker.exists())
         self.stub("git-credential-azdo", """
 [ "$1" = get ] && grep -q '^path=example/project/_git/repo$' || exit 99
 printf 'username=synthetic\\npassword=synthetic-not-for-logs\\n'
 """)
-        self.stub("vault", "echo synthetic-not-for-logs; exit 1")
-        marker = env_file.parent / "work-auth.ready"
-        result = self.command(BASH, script, check=False)
-        self.assertIn("run vault login", result.stderr)
-        self.assertNotIn("synthetic-not-for-logs", result.stdout + result.stderr)
-        self.assertFalse(marker.exists())
-        self.stub("vault", "echo synthetic-not-for-logs; exit 0")
         result = self.command(BASH, script)
         self.assertNotIn("synthetic-not-for-logs", result.stdout + result.stderr)
         self.assertTrue(marker.exists())
@@ -286,7 +285,6 @@ printf 'username=synthetic\\npassword=synthetic-not-for-logs\\n'
         self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
         for tool in ("mise", "uv"):
             self.stub(tool, "exit 0")
-        self.stub("vault", "exit 0")
         self.stub("curl", """
 while [ $# -gt 0 ]; do
   case "$1" in --cacert) ca=$2; shift ;; -o) out=$2; shift ;; https://*) url=$1 ;; esac

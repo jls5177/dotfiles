@@ -272,7 +272,7 @@ command() {
     def test_arch_packages_are_native_and_profile_scoped(self):
         log = self.base / "packages"
         self.stub("id", "echo 0")
-        self.stub("brew", f'echo brew >> "{log}"; exit 99')
+        self.stub("brew", f'[ "$1" != shellenv ] || exit 0; echo brew >> "{log}"; exit 99')
         self.stub("sudo", f'echo sudo >> "{log}"; exit 99')
         self.stub("pacman", f'''
 if [ "$1" = -Qq ]; then
@@ -784,18 +784,24 @@ if [ "$1" = bundle ]; then printf '%s\\n' "$*" >> "{log}"; fi
 module OS
   def self.mac?; ENV["TEST_MACOS"] == "1"; end
 end
+HOMEBREW_PREFIX = ENV["TEST_PREFIX"]
 def brew(name); puts "brew:#{name}"; end
 def cask(name); puts "cask:#{name}"; end
 load ARGV[0]
 '''
         for macos in ("0", "1"):
-            self.env["TEST_MACOS"] = macos
+            self.env.update(TEST_MACOS=macos, TEST_PREFIX=str(self.base / "prefix"))
             result = self.run_command([
                 ruby, "-e", program, ROOT / "home/Brewfile-Msft",
             ])
             self.assertNotIn("brew:azure-cli", result.stdout)
             self.assertEqual("cask:azure-cli" in result.stdout, macos == "1")
             self.assertEqual("cask:microsoft-edge" in result.stdout, macos == "1")
+        # An az that is already installed, for example by the old formula, stays.
+        (self.base / "prefix/bin").mkdir(parents=True)
+        (self.base / "prefix/bin/az").touch()
+        result = self.run_command([ruby, "-e", program, ROOT / "home/Brewfile-Msft"])
+        self.assertNotIn("cask:azure-cli", result.stdout)
 
     def test_homebrew_environment_path_order_stays_stable(self):
         for directory in ("bin", "sbin"):

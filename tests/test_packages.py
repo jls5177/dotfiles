@@ -19,6 +19,16 @@ class PackageTests(unittest.TestCase):
         self.assertIn(("packages-arch-work.txt", "arch", "azure-cli"), packages)
         self.assertNotIn(("packages-arch.txt", "arch", "azure-cli"), packages)
 
+    def test_sync_never_upgrades_installed_homebrew_packages(self):
+        hooks = [path.read_text() for path in (ROOT / "home").glob("run_*")]
+        bundles = [line for text in hooks for line in text.splitlines()
+                   if "brew bundle install" in line and "log::" not in line]
+        self.assertTrue(bundles)
+        self.assertTrue(all("--no-upgrade" in line for line in bundles), bundles)
+        installs = [line.strip() for text in hooks for line in text.splitlines()
+                    if "brew install" in line and "command -v" not in line and "log::" not in line]
+        self.assertTrue(all("HOMEBREW_NO_INSTALL_UPGRADE=1" in line for line in installs), installs)
+
     def test_bootstrap_does_not_refresh_pacman_database_unattended(self):
         with tempfile.TemporaryDirectory(prefix="package-test-", dir=ROOT) as tmp:
             root = Path(tmp)

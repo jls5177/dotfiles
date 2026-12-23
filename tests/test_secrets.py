@@ -671,7 +671,8 @@ exec /bin/mv "$@"
         self.assertEqual(len(before), 10)
         for path in ssh_source.iterdir():
             path.unlink()
-        shutil.copytree(ROOT / "home/private_dot_ssh", ssh_source, dirs_exist_ok=True)
+        shutil.copytree(ROOT / "home/private_dot_ssh", ssh_source, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("*encrypted_*"))
         for name in before:
             self.assertNotIn(f".ssh/{name}\n", self.wrapper("managed").stdout)
         self.wrapper("apply")

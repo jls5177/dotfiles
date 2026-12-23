@@ -24,7 +24,6 @@ brew "nmap"
 brew "postgresql@18"
 brew "ruby"
 brew "asmvik/formulae/skhd", trusted: true
-brew "asmvik/formulae/yabai", trusted: true
 brew "tree"
 brew "watch"
 brew "wget"
@@ -61,5 +60,5 @@ cask "wireshark-app"
 cask "xquartz"
 
 cask "microsoft-office"
-cask "windows-app"
+cask "windows-app" unless File.exist?("/Applications/Windows App.app")
 cask "firefox"

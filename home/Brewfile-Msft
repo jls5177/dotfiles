@@ -6,5 +6,5 @@ brew "ipmitool"
 brew "openfortivpn"
 brew "qemu"
 brew "uv"
-cask "azure-cli" if OS.mac?
+cask "azure-cli" if OS.mac? && !File.exist?("#{HOMEBREW_PREFIX}/bin/az")
 cask "microsoft-edge" if OS.mac?

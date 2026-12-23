@@ -119,6 +119,9 @@ export PATH=/apollo/env/Simoju-Dev-Tools/bin:$PATH
 () {
   local conda_executable hook
   conda_executable="$(dotfiles-helper env conda-path)"
+  # Make conda available without letting its base environment replace python.
+  # Newer conda rejects setting both names; both old and new accept this one.
+  [[ -n "$CONDA_AUTO_ACTIVATE$CONDA_AUTO_ACTIVATE_BASE" ]] || export CONDA_AUTO_ACTIVATE_BASE=false
   if [[ -n "$conda_executable" ]] && hook="$("$conda_executable" shell.zsh hook)"; then
     eval "$hook"
   fi

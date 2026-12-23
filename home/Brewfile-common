@@ -73,6 +73,6 @@ brew "hashicorp/tap/vault", trusted: true
 brew "skate"        # Charm personal key-value store
 
 # --- go / npm packages (require the runtimes above) ---
-go "github.com/charmbracelet/gum"  # Glamorous shell scripts
-npm "@github/copilot"              # GitHub Copilot CLI
+brew "gum"  # Glamorous shell scripts
+npm "@github/copilot" unless File.exist?("#{HOMEBREW_PREFIX}/bin/copilot")  # GitHub Copilot CLI
 npm "corepack"                     # Node package-manager manager

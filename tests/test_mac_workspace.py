@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Behavior tests with a private filesystem and simulated macOS commands."""
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 import plistlib
+import pty
 import pwd
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -26,10 +31,13 @@ OD_META = "dsAttrTypeStandard:MetaAutomountMap"
 OD_INFO = "dsAttrTypeStandard:AutomountInformation"
 FAKE = r'''
 import json
+import os
 from pathlib import Path
 import plistlib
+import pwd
 import shlex
 import sys
+import time
 
 tool = Path(sys.argv[0]).name
 root = Path(sys.argv[0]).absolute().parent.parent
@@ -51,6 +59,32 @@ def save():
 def log(*details):
     with (root / "calls.jsonl").open("a") as out:
         print(json.dumps([tool, args, list(details)]), file=out)
+
+if tool == "sudo":
+    log(dict(os.environ))
+    if data.get("refuse_sudo"):
+        print("sudo: first diagnostic\nsudo: second diagnostic", end="", file=sys.stderr)
+        sys.exit(1)
+    if data.get("sudo_tty_prompt"):
+        print("sudo: pre-start diagnostic", end="", file=sys.stderr, flush=True)
+        with open("/dev/tty", "r+b", buffering=0) as tty:
+            tty.write(b"FAKE sudo password: ")
+            assert os.read(tty.fileno(), 1) == b"\n"
+    if args[0] == "-A":
+        args = args[1:]
+    assert args[:3] == ["/bin/bash", "-p", "-c"], args[:3]
+    change = data.get("sudo_change", {})
+    if "uuid" in change:
+        volumes[0]["APFSVolumeUUID"] = change["uuid"]
+        keys[change["uuid"]] = keys.pop(data["uuid"])
+        save()
+    if "synthetic" in change:
+        (root / "etc/synthetic.conf").write_text(change["synthetic"])
+    if "state" in change:
+        (root / "Library/Application Support/mac-workspace/volume.workspace").write_text(change["state"])
+    os.environ.update(SUDO_USER=pwd.getpwuid(os.getuid()).pw_name, SUDO_UID=str(os.getuid()))
+    os.environ.update(data.get("sudo_identity", {}))
+    os.execv(args[0], args)
 
 def plist(value):
     sys.stdout.buffer.write(plistlib.dumps(value))
@@ -262,11 +296,20 @@ elif tool == "automount":
 elif tool == "chown":
     log()
     assert Path(args[-1]).is_relative_to(root)
+    if data.get("pause_staging") and Path(args[-1]).name.startswith(".mac-workspace."):
+        (root / "paused").touch()
+        deadline = time.monotonic() + 10
+        while not (root / "resume").exists():
+            assert time.monotonic() < deadline, "setup was not resumed"
+            time.sleep(0.01)
+    if data.get("interrupt_staging") and Path(args[-1]).name.startswith(".mac-workspace."):
+        import signal
+        signal.signal(signal.SIGINT, lambda *_: None)
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        (root / "staging-ready").touch()
+        time.sleep(2)
     if args[-1].endswith("/Volumes/workspace") and data.get("fail_volume_chown"):
         sys.exit(1)
-elif tool == "sudo":
-    log()
-    raise AssertionError("test mode must never invoke sudo")
 else:
     raise AssertionError(tool)
 '''
@@ -280,9 +323,8 @@ class WorkspaceTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.user = pwd.getpwuid(os.getuid()).pw_name
-        self.env = {**os.environ, "MAC_WORKSPACE_TEST_ROOT": str(self.root),
-                    "TMPDIR": str(self.root)}
-        self.env.pop("BASH_ENV", None)
+        self.env = {"MAC_WORKSPACE_TEST_ROOT": str(self.root), "TMPDIR": str(self.root),
+                    "HOME": str(self.root)}
         for directory in ("bin", "private/etc", "Library/Application Support", "Volumes",
                           "System/Volumes/Data", f"Users/{self.user}"):
             (self.root / directory).mkdir(parents=True)
@@ -318,11 +360,16 @@ class WorkspaceTests(unittest.TestCase):
                 if details and details[0] in ("store", "read", "add", "verify",
                                                "encrypt", "delete-generic-password")]
 
-    def run_tool(self, *args, ok=True):
+    def run_tool(self, *args, ok=True, elevations=None):
+        before = len(self.calls())
         result = subprocess.run(["/bin/bash", TOOL, *args], env=self.env, cwd=self.root,
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
-        self.assertFalse(any(tool == "sudo" for tool, _, _ in self.calls()))
+        if elevations is None:
+            elevations = int(bool(args) and "--dry-run" not in args and
+                             args[0] in ("setup", "encrypt", "passphrase", "uninstall"))
+        self.assertEqual(sum(tool == "sudo" for tool, _, _ in self.calls()[before:]),
+                         elevations, args)
         return result
 
     def install_volume(self, encrypted=True, secret="existing-test-pass", key=True, **fields):
@@ -336,10 +383,191 @@ class WorkspaceTests(unittest.TestCase):
 
     def assert_private(self, secret, *results):
         self.assertRegex(secret, r"^[0-9a-f]{96}$")
+        self.assert_not_in_elevation(secret)
         for _, args, _ in self.calls():
             self.assertTrue(all(secret not in arg for arg in args))
         for result in results:
             self.assertNotIn(secret, result.stdout + result.stderr)
+
+    def assert_not_in_elevation(self, secret):
+        for tool, args, details in self.calls():
+            if tool == "sudo":
+                self.assertFalse(any(secret in arg for arg in args))
+                self.assertFalse(any(secret in key or secret in value
+                                     for key, value in details[0].items()))
+
+    def test_askpass_refusal_does_not_start_or_retry_operation(self):
+        self.configure(refuse_sudo=True)
+        before = self.data()
+        self.env["SUDO_ASKPASS"] = str(self.root / "bin/askpass")
+        result = self.run_tool("setup", "--link", "work", "--home", ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(),
+                         ["sudo: first diagnostic", "sudo: second diagnostic",
+                          "mac-workspace: Elevation did not start; no changes were made."])
+        self.assertEqual(self.data(), before)
+        self.assertFalse(self.state.exists() or self.synth.exists() or self.home_link.is_symlink())
+        self.assertFalse(any(tool in ("security", "chown", "automount")
+                             for tool, _, _ in self.calls()))
+        self.assertEqual([args[0] for tool, args, _ in self.calls() if tool == "sudo"], ["-A"])
+
+    def test_sudo_prompt_still_reaches_controlling_terminal(self):
+        self.install_volume()
+        self.configure(sudo_tty_prompt=True)
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                os.chdir(self.root)
+                os.execve("/bin/bash", ["/bin/bash", str(TOOL), "setup"], self.env)
+            finally:
+                os._exit(127)
+        output = b""
+        prompted = False
+        deadline = time.monotonic() + 10
+        try:
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master], [], [], max(0, deadline - time.monotonic()))
+                if not ready:
+                    break
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break
+                if not chunk:
+                    break
+                output += chunk
+                if not prompted and b"FAKE sudo password: " in output:
+                    prompted = True
+                    os.write(master, b"\n")
+            done, status = 0, 0
+            while time.monotonic() < deadline:
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    break
+                time.sleep(0.01)
+            if done:
+                pid = 0
+            self.assertTrue(prompted, output)
+            self.assertTrue(done and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, output)
+            self.assertNotIn(b"pre-start diagnostic", output)
+            self.assertNotIn(b"Elevation did not start", output)
+            self.assertIn(b"WARNING: The System keychain decrypt ACL", output)
+        finally:
+            os.close(master)
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+
+    def test_passphrase_keeps_stdout_and_secret_out_of_elevation(self):
+        secret = "existing-private-test-passphrase"
+        self.install_volume(secret=secret)
+        result = self.run_tool("passphrase", "workspace")
+        self.assertEqual(result.stdout, secret + "\n")
+        self.assertNotIn(secret, result.stderr)
+        self.assert_not_in_elevation(secret)
+
+    def test_sudo_identity_must_match_before_any_operation(self):
+        for identity in ({"SUDO_UID": "0"}, {"SUDO_USER": "other-user"}):
+            with self.subTest(identity=identity):
+                self.configure(sudo_identity=identity)
+                result = self.run_tool("setup", ok=False)
+                self.assertIn("Sudo user and UID do not match", result.stderr)
+                self.assertFalse(self.state.exists() or self.operations())
+                self.assertFalse((self.state.parent / ".mac-workspace-operation.lock").exists())
+
+    def test_setup_rechecks_volume_uuid_after_elevation(self):
+        other_uuid = "5E74C4C0-ACB3-44D2-8646-10FFAD3D0360"
+        self.assert_setup_rejects_elevation_change({"uuid": other_uuid}, "changed since preflight")
+
+    def test_setup_rechecks_synthetic_config_after_elevation(self):
+        self.assert_setup_rejects_elevation_change({"synthetic": "work\tVolumes/other\n"},
+                                                   "Conflicting synthetic mapping")
+
+    def test_setup_rechecks_saved_record_after_elevation(self):
+        other_uuid = "5E74C4C0-ACB3-44D2-8646-10FFAD3D0360"
+        self.assert_setup_rejects_elevation_change({"state": f"existing\t{other_uuid}\n"},
+                                                   "Saved configuration for workspace does not match")
+
+    def assert_setup_rejects_elevation_change(self, change, message):
+        self.install_volume()
+        self.synth.write_text("# unchanged\n")
+        record = self.state / "volume.workspace"
+        if "state" in change:
+            self.run_tool("setup")
+        expected = self.data()
+        expected["sudo_change"] = change
+        if "uuid" in change:
+            expected["volumes"][0]["APFSVolumeUUID"] = change["uuid"]
+            expected["keys"][change["uuid"]] = expected["keys"].pop(UUID)
+            expected.setdefault("records", {})
+        self.configure(sudo_change=change)
+        before = len(self.calls())
+        result = self.run_tool("setup", "--link", "work", "--home", ok=False)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.home_link.exists() or self.home_link.is_symlink())
+        self.assertEqual(self.synth.read_text(), change.get("synthetic", "# unchanged\n"))
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()) if self.state.exists() else [],
+                         ["volume.workspace"] if "state" in change else [])
+        if "state" in change:
+            self.assertEqual(record.read_text(), change["state"])
+        self.assertTrue(self.data() == expected, "simulated disk, Keychain or directory data changed")
+        self.assertFalse(any(tool in ("security", "chown", "automount") or
+                             (tool == "dscl" and args[:2] in ([".", "-create"], [".", "-delete"]))
+                             for tool, args, _ in self.calls()[before:]))
+
+    def test_setup_holds_operation_lock_during_staged_write(self):
+        self.install_volume()
+        self.configure(pause_staging=True)
+        lock = self.state.parent / ".mac-workspace-operation.lock"
+        with subprocess.Popen(["/bin/bash", TOOL, "setup"], env=self.env, cwd=self.root,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                deadline = time.monotonic() + 10
+                while not (self.root / "paused").exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue((self.root / "paused").exists(), "did not reach the staged write")
+                with lock.open() as contender:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                (self.root / "resume").touch()
+                stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, stdout + stderr)
+        with lock.open() as contender:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_signals_keep_exit_status_and_clean_staging_files(self):
+        self.install_volume()
+        self.configure(interrupt_staging=True)
+        ready = self.root / "staging-ready"
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig):
+                ready.unlink(missing_ok=True)
+                before = len(self.calls())
+                with subprocess.Popen(["/bin/bash", TOOL, "setup"], env=self.env, cwd=self.root,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True) as process:
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertTrue(ready.exists(), "did not reach the staged write")
+                        process.send_signal(sig)
+                        stdout, stderr = process.communicate(timeout=10)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                    self.assertEqual(process.returncode, 128 + sig, stdout + stderr)
+                self.assertEqual(sum(tool == "sudo" for tool, _, _ in self.calls()[before:]), 1)
+                self.assertEqual(list(self.state.glob(".mac-workspace.*")), [])
+                self.assertFalse((self.state / "volume.workspace").exists())
 
     def test_create_uses_startup_container_and_saves_before_create_and_delete(self):
         result = self.run_tool("setup", "--quota", "50g")
@@ -363,7 +591,11 @@ class WorkspaceTests(unittest.TestCase):
         self.assert_private(self.data()["keys"][UUID]["secret"], result)
         self.assertIn("Back up the passphrase", result.stdout)
         before = len(self.calls())
-        self.assertIn("verified when it was saved", self.run_tool("setup").stdout)
+        rerun = self.run_tool("setup").stdout
+        self.assertIn("verified when it was saved", rerun)
+        self.assertIn("was not rechecked", rerun)
+        self.assertIn("mac-workspace passphrase workspace from Terminal", rerun)
+        self.assertNotIn("Back up the passphrase", rerun)
         self.assertFalse(any(details == ["read", UUID] or
                              (tool == "chown" and args[-1].endswith("/Volumes/workspace"))
                              for tool, args, details in self.calls()[before:]))
@@ -535,6 +767,55 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.operations(), [["read", UUID]])
         self.assertEqual(self.data()["keys"], keys)
 
+    def test_adopted_legacy_item_does_not_need_passphrase_again(self):
+        self.install_volume()
+        adopted = self.run_tool("setup")
+        self.assertIn("saved passphrase verified", adopted.stdout)
+        record = self.state / "volume.workspace"
+        self.assertEqual(record.read_text(), f"existing\t{UUID}\n")
+
+        keys = self.data()["keys"]
+        for trusted, exposed in ((AGENTS, False), ([*AGENTS, SECURITY], True)):
+            with self.subTest(exposed=exposed):
+                keys[UUID]["trusted"] = trusted
+                self.configure(keys=keys)
+                before = len(self.calls())
+                state_before = (record.stat().st_ino, record.stat().st_mtime_ns,
+                                self.state.stat().st_mtime_ns, self.data_path.stat().st_mtime_ns)
+                result = self.run_tool("setup")
+                self.assertIn("verified when the volume was adopted", result.stdout)
+                self.assertIn("was not rechecked", result.stdout)
+                self.assertIn("mac-workspace passphrase workspace from Terminal", result.stdout)
+                self.assertNotIn("Back up the passphrase", result.stdout)
+                self.assertEqual("WARNING: The System keychain decrypt ACL" in result.stderr, exposed)
+                self.assertEqual(state_before, (record.stat().st_ino, record.stat().st_mtime_ns,
+                                               self.state.stat().st_mtime_ns, self.data_path.stat().st_mtime_ns))
+                self.assertFalse(any(tool == "chown" or "-w" in args or
+                                     (details and details[0] == "verify")
+                                     for tool, args, details in self.calls()[before:]))
+
+    def test_legacy_adoption_record_does_not_bypass_safety_checks(self):
+        self.install_volume()
+        self.run_tool("setup")
+        record = self.state / "volume.workspace"
+        keys = self.data()["keys"]
+        keys[UUID]["trusted"] = AGENTS
+        before = len(self.operations())
+
+        record.chmod(0o666)
+        result = self.run_tool("setup", ok=False)
+        self.assertIn("Unsafe owner or permissions", result.stderr)
+        record.chmod(0o644)
+
+        for invalid_keys, message in (
+                ({}, "adoption refused"),
+                ({UUID: {**keys[UUID], "label": "other"}}, "unexpected attributes"),
+                ({**keys, PENDING: {**keys[UUID], "comment": "foreign"}}, "belongs to another setup")):
+            with self.subTest(message=message):
+                self.configure(keys=invalid_keys)
+                self.assertIn(message, self.run_tool("setup", ok=False).stderr)
+        self.assertEqual(len(self.operations()), before)
+
     def test_adoption_refuses_missing_or_wrong_passphrase(self):
         self.install_volume(key=False)
         self.assertIn("adoption refused", self.run_tool("setup", ok=False).stderr)
@@ -588,9 +869,9 @@ class WorkspaceTests(unittest.TestCase):
         self.install_volume()
         volumes = self.data()["volumes"]
         self.configure(volumes=volumes * 2)
-        self.assertIn("More than one", self.run_tool("setup", ok=False).stderr)
+        self.assertIn("More than one", self.run_tool("setup", ok=False, elevations=0).stderr)
         self.configure(volumes=[])
-        self.assertIn("not this volume", self.run_tool("setup", ok=False).stderr)
+        self.assertIn("not this volume", self.run_tool("setup", ok=False, elevations=0).stderr)
         self.assertFalse(self.operations())
 
     def test_synthetic_add_noop_preserves_unterminated_bytes_and_conflicts(self):
@@ -610,9 +891,10 @@ class WorkspaceTests(unittest.TestCase):
         fragments.mkdir()
         (fragments / "other").write_text("nix\tVolumes/other\n")
         self.assertIn("Conflicting synthetic mapping",
-                      self.run_tool("setup", "--link", "nix", ok=False).stderr)
+                      self.run_tool("setup", "--link", "nix", ok=False, elevations=0).stderr)
         (self.root / "real").mkdir()
-        self.assertIn("Something other than", self.run_tool("setup", "--link", "real", ok=False).stderr)
+        self.assertIn("Something other than",
+                      self.run_tool("setup", "--link", "real", ok=False, elevations=0).stderr)
         self.run_tool("uninstall")
         self.assertEqual(self.synth.read_bytes(), original)
 
@@ -723,7 +1005,7 @@ class WorkspaceTests(unittest.TestCase):
         self.install_volume()
         unfamiliar = b"\t/home custom_home -nobrowse\n"
         self.auto.write_bytes(unfamiliar)
-        self.assertIn("Unfamiliar", self.run_tool("setup", "--home", ok=False).stderr)
+        self.assertIn("Unfamiliar", self.run_tool("setup", "--home", ok=False, elevations=0).stderr)
         self.assertEqual(self.auto.read_bytes(), unfamiliar)
         self.assertFalse(self.home_link.is_symlink())
         self.auto.write_bytes(STOCK)
@@ -732,13 +1014,14 @@ class WorkspaceTests(unittest.TestCase):
                          {OD_INFO: ["-null"], OD_META: ["auto_master"]}}):
             self.configure(records=foreign)
             self.assertIn("Conflicting local Open Directory",
-                          self.run_tool("setup", "--home", ok=False).stderr)
+                          self.run_tool("setup", "--home", ok=False, elevations=0).stderr)
             self.assertEqual(self.data()["records"], foreign)
             self.assertFalse(self.state.exists())
         self.configure(records={}, autofs=[])
         self.home_link.parent.mkdir()
         self.home_link.write_text("untouched")
-        self.assertIn("Conflicting path", self.run_tool("setup", "--home", ok=False).stderr)
+        self.assertIn("Conflicting path",
+                      self.run_tool("setup", "--home", ok=False, elevations=0).stderr)
         self.assertEqual(self.home_link.read_text(), "untouched")
         self.assertEqual(self.auto.read_bytes(), STOCK)
 
@@ -748,7 +1031,7 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(attrs=attrs):
                 records = {"/home": attrs}
                 self.configure(records=records)
-                result = self.run_tool("setup", "--home", ok=False)
+                result = self.run_tool("setup", "--home", ok=False, elevations=0)
                 self.assertIn("incomplete local Open Directory /home record already exists", result.stderr)
                 self.assertEqual(self.data()["records"], records)
                 self.assertFalse(self.state.exists() or self.synth.exists())

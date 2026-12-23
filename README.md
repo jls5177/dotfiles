@@ -282,6 +282,10 @@ curl -fL -o mac-workspace https://raw.githubusercontent.com/jls5177/dotfiles/che
 - `mac-workspace uninstall [--dry-run]` removes unchanged settings it added,
   without deleting volumes or keychain entries.
 
+Each privileged command invokes `sudo` at most once. `status` and dry runs
+never invoke it. Set `SUDO_ASKPASS` to use an askpass helper without a terminal.
+The macOS Keychain **Allow** prompt is separate from sudo authentication.
+
 `--home` uses a local Open Directory record to override the stock `/home`
 automount, without editing `/etc/auto_master`. Updates that reset that file
 do not remove the record. Setup ensures a synthetic `/home` mapping for future
@@ -289,8 +293,11 @@ boots; if autofs is busy, reboot and rerun setup to finish.
 
 Completed UUID items trust only macOS's two volume agents for automatic
 unlock. Setup does not read back a UUID item created by `mac-workspace`.
-Adopting someone else's item requires verifying its passphrase; if macOS
-denies access, retry from Terminal on the desktop and choose **Allow**.
+Adopting an existing volume requires verifying its passphrase the first time;
+if macOS denies access, retry from Terminal on the desktop and choose **Allow**.
+On subsequent setup runs, a matching saved adoption record lets setup check
+the UUID item's attributes and access controls without rechecking the passphrase.
+To view the saved passphrase, run `mac-workspace passphrase VOLUME` from Terminal.
 
 After an interruption, keep the UUID item and any `mac-workspace.pending.NAME`
 or `mac-workspace.pending-encrypt.UUID` item. **Local users can read a pending

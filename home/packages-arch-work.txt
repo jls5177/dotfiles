@@ -6,3 +6,4 @@ esptool
 ipmitool
 openfortivpn
 qemu-desktop
+uv

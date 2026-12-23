@@ -5,5 +5,6 @@ brew "esptool"
 brew "ipmitool"
 brew "openfortivpn"
 brew "qemu"
+brew "uv"
 cask "azure-cli" if OS.mac?
 cask "microsoft-edge" if OS.mac?

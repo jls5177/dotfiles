@@ -18,17 +18,17 @@ load_vault_env
 [[ -f "$VAULT_CACERT" && -r "$VAULT_CACERT" ]] || die 'Install the CA named by VAULT_CACERT and rerun make work-auth.'
 
 credential_path
-command -v mise >/dev/null || die 'Install mise with your package manager, then rerun make work-auth.'
 if ! type -P git-credential-azdo >/dev/null; then
-  [[ -n "${AZDO_MISE_TOOL:-}" && "$AZDO_MISE_TOOL" != -* ]] || die 'Set AZDO_MISE_TOOL in vault.env to the private mise tool spec.'
-  export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes'
-  mise --yes install "$AZDO_MISE_TOOL" </dev/null >/dev/null 2>&1 ||
-    die 'mise could not install the private helper; check your mise configuration and repository access.'
-  helper=$(mise which --tool "$AZDO_MISE_TOOL" git-credential-azdo 2>/dev/null) &&
-    [[ "$helper" == /* && -x "$helper" ]] || die 'mise did not locate git-credential-azdo.'
-  mkdir -p "$HOME/.local/bin"
-  ln -s "$helper" "$HOME/.local/bin/git-credential-azdo" ||
-    die 'Could not link the helper into ~/.local/bin; check for an existing file.'
+  [[ "${LABTOOLS_SYNC_URL:-}" =~ ^https://[^[:space:]]+$ ]] || die 'Set LABTOOLS_SYNC_URL in vault.env to the lab tools sync script.'
+  for tool in curl openssl mise uv; do
+    command -v "$tool" >/dev/null || die "Install $tool (make apply installs it for the work profile), then rerun make work-auth."
+  done
+  sync=$(mktemp "${TMPDIR:-/tmp}/labtools-sync.XXXXXX")
+  trap 'rm -f "$sync"' EXIT
+  curl -fsS --proto '=https' --connect-timeout 10 --cacert "$VAULT_CACERT" -o "$sync" "$LABTOOLS_SYNC_URL" ||
+    die 'Could not download the lab tools sync script; check that the lab is reachable.'
+  LABTOOLS_CA="$VAULT_CACERT" sh "$sync" </dev/null || die 'The lab tools sync failed; fix the reported problem and rerun make work-auth.'
+  type -P git-credential-azdo >/dev/null || die 'The lab tools sync did not install git-credential-azdo.'
 fi
 
 command -v vault >/dev/null || die 'Install the Vault CLI, then rerun make work-auth.'

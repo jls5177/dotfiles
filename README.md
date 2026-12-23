@@ -388,8 +388,9 @@ default, work email if any remote matches Azure DevOps, and respects a
 per-repository `user.email`. GitHub and Gist use `gh` when available.
 
 Unlock first, then provide a private `~/.config/dotfiles/vault.env` and CA
-file (see `vault.env.example`). `make work-auth` checks the CA, mise and the
-helper, checks an existing Vault login, and requests a test credential without
+file (see `vault.env.example`). If the helper is missing, `make work-auth`
+installs it with the lab tools sync script named by `LABTOOLS_SYNC_URL`,
+trusting only your CA file for that download. It then checks an existing Vault login, and requests a test credential without
 printing it. It does not log in for you. Run `make apply` after success to enable
 the helper; without the marker Git uses its default helpers. Remove
 `~/.config/dotfiles/work-auth.ready` and apply to disable the integration.

@@ -272,6 +272,44 @@ printf 'username=synthetic\\npassword=synthetic-not-for-logs\\n'
         self.assertNotIn("synthetic-not-for-logs", result.stdout + result.stderr)
         self.assertTrue(marker.exists())
 
+    def test_work_auth_installs_missing_helper_with_lab_sync(self):
+        script = self.repo / "scripts/work-auth.sh"
+        self.identity.parent.mkdir(parents=True)
+        self.command("age-keygen", "-o", self.identity)
+        env_file = self.home / ".config/dotfiles/vault.env"
+        env_file.parent.mkdir(parents=True)
+        ca = env_file.parent / "test-ca.pem"
+        ca.touch()
+        base = (f"VAULT_ADDR=https://vault.example.invalid\nVAULT_CACERT={ca}\n"
+                "AZDO_TEST_PATH=example/project/_git/repo\n")
+        marker = env_file.parent / "work-auth.ready"
+        self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
+        for tool in ("mise", "uv"):
+            self.stub(tool, "exit 0")
+        self.stub("vault", "exit 0")
+        self.stub("curl", """
+while [ $# -gt 0 ]; do
+  case "$1" in --cacert) ca=$2; shift ;; -o) out=$2; shift ;; https://*) url=$1 ;; esac
+  shift
+done
+[ "$url" = https://git.example.invalid/sync.sh ] && [ -f "$ca" ] || exit 60
+cat > "$out" <<'SYNC'
+[ -f "$LABTOOLS_CA" ] || exit 1
+mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\nprintf "password=synthetic\\n"\n' > "$HOME/.local/bin/git-credential-azdo"
+chmod +x "$HOME/.local/bin/git-credential-azdo"
+SYNC
+""")
+        for url in ("", "LABTOOLS_SYNC_URL=http://git.example.invalid/sync.sh\n"):
+            env_file.write_text(base + url)
+            result = self.command(BASH, script, check=False)
+            self.assertIn("Set LABTOOLS_SYNC_URL", result.stderr)
+            self.assertFalse(marker.exists())
+        env_file.write_text(base + "LABTOOLS_SYNC_URL=https://git.example.invalid/sync.sh\n")
+        self.command(BASH, script)
+        self.assertTrue(marker.exists())
+        self.assertEqual(list(self.home.parent.glob("**/labtools-sync.*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

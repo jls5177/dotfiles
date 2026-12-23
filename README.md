@@ -231,6 +231,59 @@ Run `make help` for the full list including supported variables.
 
 * `scripts/chez.sh`: Simple wrapper around Chezmoi that allows you to run any Chezmoi command (useful for debugging/advanced usecases)
 
+### macOS workspace
+
+`mac-workspace` creates or adopts a case-sensitive, encrypted APFS volume in
+the startup disk's container and keeps its passphrase in the System keychain.
+It can also configure a root shortcut such as `/work` and maintain a
+`/home/$USER` link. `make apply` only installs the script; it does not run setup.
+
+On a fresh Mac, download the script to a file, inspect it, and run it as your
+normal user. No Homebrew is required:
+
+```shell
+curl -fL -o mac-workspace https://raw.githubusercontent.com/jls5177/dotfiles/chezmoi/home/scripts/executable_mac-workspace
+/bin/bash ./mac-workspace setup --link work --home --dry-run
+/bin/bash ./mac-workspace setup --link work --home
+```
+
+- `mac-workspace status` (also the default) checks configuration without sudo.
+- `mac-workspace setup [--name workspace] [--link work] [--home] [--quota 50g] [--dry-run]`
+  creates or adopts the volume. The shortcuts are optional; quota is for new
+  volumes only. Reboot after synthetic mappings change.
+- `mac-workspace encrypt VOLUME` starts encryption of an existing volume.
+  Check `diskutil apfs list` for progress.
+- `mac-workspace passphrase VOLUME` prints the secret. To back it up in a
+  password manager, run this privately from Terminal in a desktop session and
+  choose **Allow**, not **Always Allow**, or use Keychain Access.
+- `mac-workspace uninstall [--dry-run]` removes unchanged settings it added,
+  without deleting volumes or keychain entries.
+
+`--home` uses a local Open Directory record to override the stock `/home`
+automount, without editing `/etc/auto_master`. Updates that reset that file
+do not remove the record. Setup ensures a synthetic `/home` mapping for future
+boots; if autofs is busy, reboot and rerun setup to finish.
+
+Completed UUID items trust only macOS's two volume agents for automatic
+unlock. Setup does not read back a UUID item created by `mac-workspace`.
+Adopting someone else's item requires verifying its passphrase; if macOS
+denies access, retry from Terminal on the desktop and choose **Allow**.
+
+After an interruption, keep the UUID item and any `mac-workspace.pending.NAME`
+or `mac-workspace.pending-encrypt.UUID` item. **Local users can read a pending
+item** until you rerun the original command and it finishes. `status` flags
+pending items as incomplete. If an item is missing or the passphrase is wrong,
+recover it with Keychain Access; do not delete or recreate the volume to fix a
+keychain error. Synthetic mapping backups are saved alongside
+`/etc/synthetic.conf`.
+
+If `status` warns that a legacy keychain item trusts `security` or any
+application, first back up the passphrase with `mac-workspace passphrase VOLUME`.
+In **Keychain Access > System > the volume's item > Access Control**, remove
+`security` from the trusted list. If all applications are allowed, switch to
+prompting for access and keep the macOS volume agents trusted. `mac-workspace`
+may prompt for access afterwards.
+
 ### Managing secrets
 
 Secrets are encrypted with age against the recipient stored in the Chezmoi

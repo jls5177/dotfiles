@@ -1,0 +1,1317 @@
+#!/bin/bash
+set +x +v
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: mac-workspace [status]
+       mac-workspace setup [--name workspace] [--link work] [--home] [--quota SIZE] [--dry-run]
+       mac-workspace encrypt VOLUME
+       mac-workspace passphrase VOLUME
+       mac-workspace uninstall [--dry-run]
+       mac-workspace help
+EOF
+}
+
+say() { printf '%s\n' "$*"; }
+die() { say "mac-workspace: $*" >&2; exit 1; }
+exists() { [[ -L $1 || -e $1 ]]; }
+valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+run_root() {
+    if [[ -z $test_root ]]; then
+        case $1 in
+            security) shift; set -- /usr/bin/security "$@";;
+            diskutil) shift; set -- /usr/sbin/diskutil "$@";;
+            chown) shift; set -- /usr/sbin/chown "$@";;
+        esac
+    fi
+    if [[ -n $test_root || $EUID -eq 0 ]]; then
+        "$@"
+    elif [[ ${SUDO_ASKPASS+x} ]]; then
+        /usr/bin/sudo -A "$@"
+    else
+        /usr/bin/sudo "$@"
+    fi
+}
+
+plist() { printf '%s' "$1" | /usr/bin/plutil -extract "$2" raw -o - - 2>/dev/null; }
+
+find_volume() {
+    local info listing count i key candidate
+    info=$(diskutil info -plist /) || die 'Cannot read startup disk information.'
+    container=$(plist "$info" APFSContainerReference) || die 'The startup disk has no APFS container.'
+    [[ $container =~ ^disk[0-9]+$ ]] || die 'Invalid APFS container identifier.'
+    listing=$(diskutil apfs list -plist "$container") || die "Cannot list APFS volumes in $container."
+    [[ $(plist "$listing" Containers) == 1 &&
+       $(plist "$listing" Containers.0.ContainerReference) == "$container" ]] ||
+        die "Unexpected APFS listing for $container."
+    count=$(plist "$listing" Containers.0.Volumes) || die 'Cannot read the APFS volume list.'
+    [[ $count =~ ^[0-9]+$ ]] || die 'Invalid APFS volume list.'
+    uuid='' device='' roles='' encrypted='' encrypting=false filesystem='' mounted=''
+    for ((i=0; i<count; i++)); do
+        key=Containers.0.Volumes.$i
+        candidate=$(plist "$listing" "$key.Name") || die 'Cannot read an APFS volume name.'
+        [[ $candidate == "$name" ]] || continue
+        [[ -z $uuid ]] || die "More than one volume named $name in $container."
+        uuid=$(plist "$listing" "$key.APFSVolumeUUID") || die "Cannot read the UUID of $name."
+        device=$(plist "$listing" "$key.DeviceIdentifier") || die "Cannot read the device of $name."
+        roles=$(plist "$listing" "$key.Roles") || die "Cannot read APFS roles for $name."
+        encrypted=$(plist "$listing" "$key.FileVault") || die "Cannot read FileVault state for $name."
+        encrypting=$(plist "$listing" "$key.CryptoMigrationOn" || printf 'false')
+        [[ $uuid =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ &&
+           $device =~ ^disk[0-9]+s[0-9]+$ && $roles =~ ^[0-9]+$ &&
+           ( $encrypted == true || $encrypted == false ) ]] || die "Invalid APFS metadata for $name."
+    done
+    if [[ -n $uuid ]]; then
+        info=$(diskutil info -plist "$device") || die "Cannot read APFS information for $name."
+        [[ $(plist "$info" VolumeUUID) == "$uuid" ]] || die "The device for $name has changed."
+        filesystem=$(plist "$info" FilesystemName || :)
+        mounted=$(plist "$info" MountPoint || :)
+    fi
+    if exists "$test_root/Volumes/$name"; then
+        [[ -n $uuid && $mounted == "/Volumes/$name" &&
+           -d $test_root/Volumes/$name && ! -L $test_root/Volumes/$name ]] ||
+            die "/Volumes/$name already exists and is not this volume's mount point."
+    fi
+}
+
+require_no_role() { [[ $roles == 0 ]] || die "$name has an APFS role; refusing to modify or adopt it."; }
+require_adoptable() {
+    require_no_role
+    [[ $filesystem == 'Case-sensitive APFS' ]] || die "$name is not case-sensitive APFS."
+    [[ $encrypted == true ]] || die "$name is not FileVault-encrypted. Use encrypt if appropriate."
+}
+
+recorded_volume_matches() {
+    local record=$state_dir/volume.$name content
+    if ! exists "$record"; then return 0; fi
+    [[ -n $uuid && -f $record && ! -L $record ]] || return 1
+    content=$(/bin/cat "$record") || return 1
+    [[ $content == "added"$'\t'"$uuid" || $content == "existing"$'\t'"$uuid" ]]
+}
+
+key_qualified() {
+    "$@" security find-generic-password -a "$item" -s "$item" -D "$kind" -l "$name" "$keychain"
+}
+
+key_acl() {
+    "$@" security dump-keychain -a "$keychain" 2>/dev/null | /usr/bin/awk -v uuid="$uuid" '
+        function finish_entry() {
+            if (!entry) return
+            if (!auth || (decrypt && (applications < 0 || seen != applications))) unknown=1
+            if (decrypt) decrypt_entries++
+            entry=0
+        }
+        function finish_item() {
+            finish_entry()
+            if (account && service) {
+                matches++
+                if (!decrypt_entries || entries != expected) unknown=1
+            }
+            account=service=entries=decrypt_entries=0
+            expected=-1
+        }
+        BEGIN { expected=-1 }
+        /^keychain:/ { finish_item(); next }
+        {
+            line=$0
+            sub(/^[[:space:]]+/, "", line)
+            if (line == "\"acct\"<blob>=\"" uuid "\"") account=1
+            if (line == "\"svce\"<blob>=\"" uuid "\"") service=1
+            if (!account || !service) next
+            if (line ~ /^access: [0-9]+ entr(y|ies)$/) expected=$2
+            if (line ~ /^entry [0-9]+:$/) {
+                finish_entry()
+                entries++
+                entry=1
+                auth=decrypt=seen=0
+                applications=-1
+                next
+            }
+            if (!entry) next
+            if (line ~ /^authorizations \([0-9]+\):/) {
+                sub(/^[^:]+:/, "", line)
+                auth=1
+                if (line ~ /(^|[[:space:]])any([[:space:]]|$)/) {
+                    any_authorization=decrypt=1
+                } else {
+                    decrypt=(line ~ /(^|[[:space:]])decrypt([[:space:]]|$)/)
+                }
+            }
+            if (!decrypt) next
+            if (line == "applications: <null>") {
+                applications=0
+                any_app=1
+            } else if (line ~ /^applications \([0-9]+\):$/) {
+                sub(/^applications \(/, "", line)
+                applications=line+0
+            } else if (applications >= 0 && line ~ /^[0-9]+:[[:space:]]+/) {
+                sub(/^[0-9]+:[[:space:]]+/, "", line)
+                seen++
+                if (line ~ /^\/usr\/bin\/security([[:space:]]+\(|$)/) security_app=1
+                if (line ~ /^\/System\/Library\/CoreServices\/APFSUserAgent([[:space:]]+\(|$)/) apfs++
+                else if (line ~ /^\/System\/Library\/CoreServices\/CSUserAgent([[:space:]]+\(|$)/) cs++
+                else extra++
+                if (line !~ /^\//) unknown=1
+            }
+        }
+        END {
+            finish_item()
+            if (matches != 1) print "unknown"
+            else if (any_app) print "any application"
+            else if (security_app) print "/usr/bin/security"
+            else if (unknown) print "unknown"
+            else if (apfs == 1 && cs == 1 && !extra && !any_authorization) print "strict"
+            else print "restricted"
+        }
+    '
+}
+
+check_key_acl() {
+    local acl
+    acl=$(key_acl command) || acl=unknown
+    case $acl in
+        strict|restricted) ;;
+        unknown) say "  System keychain decrypt ACL could not be checked for $name.";;
+        *) say "WARNING: The System keychain decrypt ACL for $name trusts $acl. Unprivileged processes may be able to read its passphrase; review this item's Access Control." >&2;;
+    esac
+}
+
+key_inventory() {
+    "$@" security dump-keychain -a "$keychain" 2>/dev/null | /usr/bin/awk -v name="$name" '
+        function finish() {
+            if (account == service && service ~ /^mac-workspace\.pending(-encrypt)?\.[A-Za-z0-9][A-Za-z0-9._-]*$/)
+                print "pending " service
+            if (account == service && length(service) == 36 && service ~ /^[[:xdigit:]-]+$/ &&
+                label == name && (comment == "mac-workspace:encrypt" || comment ~ /^mac-workspace:create:/))
+                print "final " service
+            account=service=label=comment=""
+        }
+        /^keychain:/ { finish(); next }
+        {
+            line=$0
+            sub(/^[[:space:]]+/, "", line)
+            if (line !~ /<blob>="[^"]*"$/) next
+            value=line
+            sub(/^.*<blob>="/, "", value)
+            sub(/"$/, "", value)
+            if (line ~ /^"acct"<blob>/) account=value
+            else if (line ~ /^"svce"<blob>/) service=value
+            else if (line ~ /^(0x00000007[[:space:]]+|"labl")<blob>/) label=value
+            else if (line ~ /^"icmt"<blob>/) comment=value
+        }
+        END { finish() }
+    '
+}
+
+key_lookup() {
+    local rc
+    item=$1
+    if metadata=$(run_root security find-generic-password -a "$item" -s "$item" "$keychain" 2>/dev/null); then
+        key_qualified run_root >/dev/null 2>&1 ||
+            die "The System keychain item for $item has unexpected attributes; it was not changed."
+        return 0
+    else
+        rc=$?
+        [[ $rc -eq 44 ]] || die "Cannot inspect the System keychain item for $item (exit $rc)."
+        return 1
+    fi
+}
+key_read() {
+    local key_secret
+    export -n key_secret
+    key_secret=$(run_root security find-generic-password -w -a "$1" -s "$1" \
+        -D "$kind" -l "$name" "$keychain" 2>/dev/null && printf '\001') || return "$?"
+    [[ $key_secret == *$'\n\001' ]] || return 1
+    key_secret=${key_secret%$'\n\001'}
+    [[ -n $key_secret && $key_secret != *[$'\r\n']* ]] || return 1
+    printf '%s' "$key_secret"
+}
+
+key_read_error() {
+    if [[ $1 -eq 36 ]]; then
+        die "Keychain denied non-interactive access to $2 (exit 36). Run from Terminal in a desktop session and choose Allow, not Always Allow, or use Keychain Access to view the item."
+    fi
+    die "Cannot read the System keychain passphrase for $2 (exit $1)."
+}
+
+new_secret() { /usr/bin/od -An -v -tx1 -N 48 /dev/urandom | /usr/bin/tr -d '[:space:]'; }
+
+store_key() {
+    local readback trusted_apps
+    export -n readback
+    local strict_keychain_trust='-T "/System/Library/CoreServices/APFSUserAgent" -T "/System/Library/CoreServices/CSUserAgent"'
+    if [[ $4 == pending ]]; then
+        trusted_apps='-T "/usr/bin/security"'
+        pending_warning=$1
+    else
+        trusted_apps=$strict_keychain_trust
+    fi
+    [[ $2 =~ ^[0-9a-f]{96}$ ]] || die 'Refusing to store an invalid generated passphrase.'
+    printf 'add-generic-password -a "%s" -s "%s" -D "%s" -l "%s" -j "%s" %s -w "%s" "%s"\n' \
+        "$1" "$1" "$kind" "$name" "$3" "$trusted_apps" "$2" "$keychain" |
+        run_root security -i >/dev/null 2>&1 ||
+        die "Keychain write failed for $1. Retained any saved entries; no overwrite was attempted."
+    if ! key_lookup "$1" || ! key_marked "$3"; then
+        die "Keychain did not record the expected ownership marker for $1; retained any saved entries."
+    fi
+    if [[ $4 == pending ]]; then
+        readback=$(key_read "$1") && [[ $readback == "$2" ]] ||
+            die "Could not read back the saved passphrase for $1; retained any saved entries."
+    else
+        confirm_strict_acl
+    fi
+}
+
+key_marked() { [[ $metadata == *"\"icmt\"<blob>=\"$1\""* ]]; }
+
+tool_key() {
+    local create_re='"icmt"<blob>="mac-workspace:create:[A-Za-z_][A-Za-z0-9._-]*"'
+    key_marked mac-workspace:encrypt || [[ $metadata =~ $create_re ]]
+}
+
+confirm_strict_acl() {
+    [[ $(key_acl run_root) == strict ]] ||
+        die "Could not confirm the strict decrypt ACL of the UUID item for $name. No items were overwritten; inspect Access Control in Keychain Access."
+}
+
+clear_pending() {
+    run_root security delete-generic-password -a "$1" -s "$1" -D "$kind" -l "$name" "$keychain" >/dev/null 2>&1 ||
+        die "Cannot remove the verified pending item $1. It was retained for retry."
+    pending_warning=''
+}
+
+report_pending_failure() {
+    local rc=$?
+    if [[ $rc -ne 0 && -n $pending_warning ]]; then
+        say "WARNING: Pending keychain item $pending_warning may remain. Local users can read it until the operation finishes; rerun the same command after resolving the error." >&2
+    fi
+    return "$rc"
+}
+
+verify_secret() {
+    printf '%s\n' "$1" | run_root diskutil apfs unlockVolume "$uuid" -user "$uuid" -verify -stdinpassphrase >/dev/null 2>&1
+}
+
+verify() {
+    verify_secret "$1" ||
+        die "The saved passphrase did not verify for $name. Entries were kept; recover the correct item in Keychain Access and retry."
+}
+
+backup_message() {
+    say "Back up the passphrase with mac-workspace passphrase $name from Terminal in a desktop session. Choose Allow, not Always Allow."
+}
+
+configure_volume() {
+    local secret='' pending created=false owner_marker owner_task expected_uuid inventory result
+    export -n secret
+    pending=mac-workspace.pending.$name
+    owner_marker=mac-workspace:create:$target_user
+    owner_task=$state_dir/ownership.$name
+    if [[ -n $uuid ]] && key_lookup "mac-workspace.pending-encrypt.$uuid"; then
+        pending_warning=$item
+        die "An encryption transaction is incomplete. Rerun mac-workspace encrypt $name to finish it."
+    fi
+    if key_lookup "$pending"; then
+        pending_warning=$pending
+        key_marked "$owner_marker" || die "Pending keychain item $pending belongs to another setup; no entries were changed."
+        secret=$(key_read "$pending") || key_read_error "$?" "$pending"
+        [[ $secret =~ ^[0-9a-f]{96}$ ]] || die "Invalid passphrase in $pending; entry retained."
+    fi
+    if [[ -z $uuid ]]; then
+        inventory=$(key_inventory run_root) || die 'Cannot check for an orphaned UUID keychain item.'
+        while IFS= read -r result; do
+            if [[ $result == 'final '* ]]; then
+                die "A strict UUID item exists for $name but the volume is missing. Without its pending item the tool cannot recover the passphrase. Saved entries were not changed."
+            fi
+        done <<< "$inventory"
+        if [[ -z $secret ]]; then
+            secret=$(new_secret) || die 'Could not generate a passphrase.'
+            store_key "$pending" "$secret" "$owner_marker" pending
+        fi
+        set -- apfs addVolume "$container" 'Case-sensitive APFS' "$name" -stdinpassphrase
+        if [[ -n $quota ]]; then set -- "$@" -quota "$quota"; fi
+        printf '%s\n' "$secret" | run_root diskutil "$@" >/dev/null 2>&1 ||
+            die "Could not create $name. Kept $pending; rerun setup to resume, or recover the entry in Keychain Access."
+        find_volume
+        [[ -n $uuid ]] || die "Cannot locate the new volume. Kept $pending; rerun setup to resume."
+    fi
+    require_adoptable
+    if [[ -n $pending_warning ]]; then
+        verify "$secret"
+        if key_lookup "$uuid"; then
+            key_marked "$owner_marker" || die "The UUID item for $name does not belong to this creation; both entries were kept."
+            confirm_strict_acl
+        else
+            store_key "$uuid" "$secret" "$owner_marker" strict
+        fi
+        created=true
+        if ! exists "$state_dir/volume.$name"; then worker record-ownership "$name" "$uuid:$target_user"; fi
+    else
+        key_lookup "$uuid" || die "No System keychain passphrase for $name ($uuid); adoption refused."
+        check_key_acl
+        if tool_key; then
+            if key_marked "$owner_marker"; then created=true; fi
+            say "Volume $name ($uuid): passphrase was verified when it was saved; the UUID item was not read."
+        else
+            secret=$(key_read "$uuid") || key_read_error "$?" "$name"
+            verify "$secret"
+            say "Volume $name ($uuid): saved passphrase verified."
+        fi
+    fi
+    if exists "$owner_task"; then
+        [[ $created == true && ! -L $owner_task && -f $owner_task &&
+           $(/bin/cat "$owner_task") == "added"$'\t'"$uuid:$target_user" ]] ||
+            die "Outstanding ownership task for $name does not match this volume or user."
+        expected_uuid=$uuid
+        find_volume
+        [[ $uuid == "$expected_uuid" && $mounted == "/Volumes/$name" &&
+           -d $test_root/Volumes/$name && ! -L $test_root/Volumes/$name ]] ||
+            die "Passphrase is saved. Mount $name at /Volumes/$name and rerun setup to finish ownership."
+        run_root chown "$target_uid" "$test_root/Volumes/$name" ||
+            die "Passphrase is saved. Rerun setup to finish ownership."
+    fi
+    worker record-volume "$name" "$created" "$uuid"
+    if exists "$owner_task"; then worker finish-ownership "$name"; fi
+    if [[ -n $pending_warning ]]; then clear_pending "$pending"; fi
+    say "Volume $name ($uuid): encrypted."
+    if [[ -n $quota && $created == false ]]; then say 'Quota applies only when creating a volume.'; fi
+}
+
+encrypt_volume() {
+    local secret='' pending final_exists=false i
+    export -n secret
+    lock_operation
+    find_volume
+    [[ -n $uuid ]] || die "Volume $name was not found in $container."
+    require_no_role
+    pending=mac-workspace.pending-encrypt.$uuid
+    if key_lookup "$pending"; then
+        pending_warning=$pending
+        key_marked mac-workspace:encrypt || die "Pending item $pending has an unexpected marker; no entries were changed."
+        secret=$(key_read "$pending") || key_read_error "$?" "$pending"
+        [[ $secret =~ ^[0-9a-f]{96}$ ]] || die "Invalid passphrase in $pending; entry retained."
+    elif [[ $encrypted == true || $encrypting == true ]]; then
+        die "$name is already encrypted or encrypting."
+    fi
+    if key_lookup "$uuid"; then
+        key_marked mac-workspace:encrypt || die "The UUID item is not from an interrupted encrypt; left untouched."
+        [[ -n $secret ]] || die "The strict UUID item exists but its pending item is missing. The tool cannot recover the passphrase non-interactively; no items were deleted."
+        confirm_strict_acl
+        final_exists=true
+    fi
+    if [[ -z $secret ]]; then
+        secret=$(new_secret) || die 'Could not generate a passphrase.'
+        store_key "$pending" "$secret" mac-workspace:encrypt pending
+    fi
+    if [[ $final_exists == false ]]; then store_key "$uuid" "$secret" mac-workspace:encrypt strict; fi
+    if [[ $encrypted == false && $encrypting == false ]]; then
+        printf '%s\n' "$secret" | run_root diskutil apfs encryptVolume "$uuid" -user disk -stdinpassphrase >/dev/null 2>&1 ||
+            die "Encryption could not be started. Saved items were kept; check diskutil apfs list and rerun encrypt."
+    fi
+    for ((i=0; i<5; i++)); do
+        if verify_secret "$secret"; then
+            clear_pending "$pending"
+            say "Passphrase verified for $name ($uuid). Encryption may continue in the background; check diskutil apfs list for progress."
+            backup_message
+            return 0
+        fi
+        if ((i<4)); then /bin/sleep 1; fi
+    done
+    die "The passphrase could not yet be verified for $name. Saved items were kept; rerun encrypt when conversion has started."
+}
+
+show_passphrase() {
+    local secret
+    export -n secret
+    find_volume
+    [[ -n $uuid ]] || die "Volume $name was not found in $container."
+    key_lookup "$uuid" || die "No System keychain passphrase for $name ($uuid)."
+    secret=$(key_read "$uuid") || key_read_error "$?" "$name"
+    say 'Warning: the passphrase will be printed to stdout. Do not log or share it.' >&2
+    say "$secret"
+}
+
+audit_encryption() {
+    local listing containers volumes i j k n key role expected label dev fv
+    listing=$(diskutil apfs list -plist) || return 1
+    containers=$(plist "$listing" Containers) && [[ $containers =~ ^[0-9]+$ ]] || return 1
+    say 'Unencrypted APFS volumes (informational):'
+    for ((i=0; i<containers; i++)); do
+        volumes=$(plist "$listing" "Containers.$i.Volumes") && [[ $volumes =~ ^[0-9]+$ ]] || return 1
+        for ((j=0; j<volumes; j++)); do
+            key=Containers.$i.Volumes.$j
+            fv=$(plist "$listing" "$key.FileVault") || return 1
+            [[ $fv == false ]] || continue
+            label=$(plist "$listing" "$key.Name") || return 1
+            dev=$(plist "$listing" "$key.DeviceIdentifier") || return 1
+            n=$(plist "$listing" "$key.Roles") && [[ $n =~ ^[0-9]+$ ]] || return 1
+            expected=
+            for ((k=0; k<n; k++)); do
+                role=$(plist "$listing" "$key.Roles.$k") || return 1
+                case $role in
+                    System|Preboot|Recovery|VM|Update|xART|Hardware|iSCPreboot|Installer|Baseband|Diagnostics|Sidecar)
+                        expected=" (expected system role: $role)"
+                        break;;
+                esac
+            done
+            printf '  %q (%s)%s\n' "$label" "$dev" "$expected"
+        done
+    done
+}
+
+status() {
+    local rc=0 key_rc=0 entry found known inventory names=(workspace)
+    if inventory=$(key_inventory command); then
+        while IFS= read -r entry; do
+            if [[ $entry == 'pending '* ]]; then
+                say "Incomplete: pending System keychain item ${entry#pending }. Local users can read its passphrase until the operation finishes; rerun the original command."
+                rc=1
+            fi
+        done <<< "$inventory"
+    else
+        say 'Pending System keychain items could not be checked.'
+    fi
+    for entry in "$state_dir"/volume.* "$state_dir"/ownership.*; do
+        [[ -f $entry && ! -L $entry ]] || continue
+        entry=${entry##*/}
+        entry=${entry#*.}
+        valid_name "$entry" || continue
+        found=false
+        for known in "${names[@]}"; do if [[ $entry == "$known" ]]; then found=true; fi; done
+        if [[ $found == false ]]; then names+=("$entry"); fi
+    done
+    for name in "${names[@]}"; do
+        find_volume
+        if [[ $name == workspace ]]; then say "Startup APFS container: $container"; fi
+        if [[ -z $uuid ]]; then
+            if [[ -f $state_dir/volume."$name" || -f $state_dir/ownership."$name" ]]; then
+                say "Volume $name: broken (configured volume is missing)."
+                rc=1
+            else
+                say "Volume $name: not configured."
+            fi
+            continue
+        fi
+        if [[ $roles != 0 || $encrypted != true || $filesystem != 'Case-sensitive APFS' ||
+              $mounted != "/Volumes/$name" || ! -d $test_root/Volumes/$name ]]; then
+            say "Volume $name ($uuid): broken (expected a role-less, encrypted case-sensitive APFS volume mounted at /Volumes/$name)."
+            rc=1
+        else
+            say "Volume $name ($uuid): encrypted, case-sensitive, mounted at $mounted."
+        fi
+        if exists "$state_dir/ownership.$name"; then
+            say '  Volume ownership setup is incomplete; rerun setup.'
+            rc=1
+        fi
+        if ! recorded_volume_matches; then
+            say '  Broken: UUID does not match the saved workspace configuration.'
+            rc=1
+        fi
+        item=$uuid
+        key_rc=0
+        key_qualified command >/dev/null 2>&1 || key_rc=$?
+        case $key_rc in
+            0)
+                say '  System keychain item present (passphrase not verified by status).'
+                check_key_acl;;
+            44) say '  System keychain item missing or attributes do not match.'; rc=1;;
+            *) say '  System keychain item cannot be checked without elevated access.';;
+        esac
+    done
+    worker paths-status || rc=1
+    audit_encryption || { say 'Cannot complete the APFS encryption audit.' >&2; rc=1; }
+    return "$rc"
+}
+
+lock_operation() {
+    worker prepare-operation-lock
+    exec 9< "${state_dir%/*}/.mac-workspace-operation.lock" || die 'Cannot open the mac-workspace operation lock.'
+    local rc
+    if /usr/bin/lockf -s -t 0 9; then return 0; else rc=$?; fi
+    if [[ $rc -eq 75 ]]; then die 'Another mac-workspace operation is running.'; fi
+    die "Cannot lock the mac-workspace operation (exit $rc)."
+}
+
+setup() {
+    local previous
+    find_volume
+    recorded_volume_matches || die "Saved configuration for $name does not match the current APFS volume."
+    [[ -z $uuid ]] || require_adoptable
+    if [[ $dry_run == true ]]; then
+        worker preflight "$name" "$link" "$with_home" "$target_user"
+        say "Dry run; no changes or sudo. Startup APFS container: $container."
+        if [[ -z $uuid ]]; then
+            say "Would create encrypted case-sensitive APFS volume $name${quota:+ (quota $quota)}, after saving a pending keychain item."
+        else
+            say "Would check the UUID item and verify the passphrase if required before adopting $name ($uuid); keychain access not checked."
+        fi
+        [[ $with_home == false ]] || say 'Would configure the local Open Directory /home override and verify the user link.'
+        return 0
+    fi
+    worker preflight "$name" "$link" "$with_home" "$target_user" >/dev/null
+    lock_operation
+    previous=$uuid
+    find_volume
+    [[ -z $previous || $previous == "$uuid" ]] || die "Volume $name changed since preflight."
+    recorded_volume_matches || die "Saved configuration for $name does not match the current APFS volume."
+    worker preflight "$name" "$link" "$with_home" "$target_user" >/dev/null
+    configure_volume
+    if [[ -n $link || $with_home == true ]]; then
+        worker install "$name" "$link" "$with_home" "$target_user"
+    fi
+    backup_message
+}
+
+worker() {
+    local code
+    code=$(root_code)
+    if [[ -n $test_root ]]; then
+        local escaped
+        escaped=$(printf '%q' "$test_root" | /usr/bin/sed 's/[\\&|]/\\&/g')
+        # These replacements intentionally contain literal references to the worker's ROOT.
+        # shellcheck disable=SC2016
+        code=$(printf '%s\n' "$code" | /usr/bin/sed \
+            -e "s|^ROOT=''|ROOT=$escaped|" \
+            -e "s|^OWNER=0|OWNER=$EUID|" \
+            -e "s|^GROUP=0|GROUP=$(/usr/bin/id -g)|" \
+            -e 's|^if \[\[ \$EUID -ne 0 \]\]|if [[ $EUID -ne "$OWNER" ]]|' \
+            -e 's|/usr/bin/dscl|"$ROOT/bin/dscl"|g; s|/sbin/mount|"$ROOT/bin/mount"|g' \
+            -e 's|/usr/sbin/automount|"$ROOT/bin/automount"|g' \
+            -e 's|/usr/sbin/chown|"$ROOT/bin/chown"|g; s|/bin/sleep 1|/usr/bin/true|g')
+    fi
+    case $1 in
+        preflight|paths-status|uninstall-plan)
+            /usr/bin/env -i /bin/bash -p -c "$code" mac-workspace-files "$@";;
+        *)
+            run_root /usr/bin/env -i /bin/bash -p -c "$code" mac-workspace-files "$@";;
+    esac
+}
+
+root_code() {
+    cat <<'ROOT_CODE'
+#!/bin/bash -p
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+umask 022
+ROOT=''
+OWNER=0
+GROUP=0
+ETC=$ROOT/private/etc
+SUPPORT=$ROOT/Library/Application\ Support
+STATE=$SUPPORT/mac-workspace
+OP_LOCK=$SUPPORT/.mac-workspace-operation.lock
+DATA=$ROOT/System/Volumes/Data
+HOME_BASE=$DATA/home
+HOME_TARGET=System/Volumes/Data/home
+AUTO=$ETC/auto_master
+STOCK='/home auto_home -nobrowse,hidefromfinder'
+OD_HOME='/Automount/\/home'
+OD_NAME=dsAttrTypeStandard:RecordName
+OD_META=dsAttrTypeStandard:MetaAutomountMap
+OD_INFO=dsAttrTypeStandard:AutomountInformation
+SYNTH=$ETC/synthetic.conf
+SCRATCH=''
+cleanup() {
+    if [[ -n $SCRATCH ]]; then /bin/rm -f "$SCRATCH"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+say() { printf '%s\n' "$*"; }
+die() { say "mac-workspace: $*" >&2; exit 1; }
+exists() { [[ -L $1 || -e $1 ]]; }
+safe_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+safe_permissions() {
+    local path=$1 details uid mode acl
+    details=$(/usr/bin/stat -f '%u %Lp' "$path") || die "Cannot inspect $path."
+    read -r uid mode <<< "$details"
+    if [[ $uid != "$OWNER" || ! $mode =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 022) != 0 )); then
+        die "Unsafe owner or permissions: $path."
+    fi
+    acl=$(/bin/ls -lde "$path") || die "Cannot inspect ACLs for $path."
+    if [[ $acl == *' allow '* ]]; then
+        die "Unexpected allow ACL on $path."
+    fi
+}
+
+safe_dir() {
+    [[ -d $1 && ! -L $1 ]] || die "Expected a real directory at $1."
+    safe_permissions "$1"
+}
+
+safe_file() {
+    [[ -f $1 && ! -L $1 ]] || die "Expected a regular file at $1."
+    safe_permissions "$1"
+}
+
+safe_etc() {
+    safe_dir "${ROOT:-/}"
+    safe_dir "$ROOT/private"
+    safe_dir "$ETC"
+}
+
+safe_support() {
+    safe_dir "${ROOT:-/}"
+    safe_dir "$ROOT/Library"
+    safe_dir "$SUPPORT"
+    if exists "$STATE"; then safe_dir "$STATE"; fi
+}
+
+ensure_dir() {
+    if ! exists "$1"; then
+        /bin/mkdir -m 755 "$1"
+        /usr/sbin/chown "$OWNER:$GROUP" "$1"
+    fi
+    safe_dir "$1"
+}
+
+ensure_lock() {
+    # Keep one inode for each kernel lock. Its contents are irrelevant, even after a reboot.
+    if ! exists "$1"; then
+        (umask 022; set -C; : > "$1") 2>/dev/null || exists "$1" ||
+            die "Cannot create lock file $1."
+    fi
+    safe_file "$1"
+}
+
+temp_next_to() {
+    local dest=$1 i tmp
+    for ((i=0; i<10; i++)); do
+        tmp=${dest%/*}/.mac-workspace.$$.$RANDOM.$RANDOM
+        if (umask 077; set -C; : > "$tmp") 2>/dev/null; then
+            SCRATCH=$tmp
+            return
+        fi
+    done
+    die "Cannot allocate a staging file beside $dest."
+}
+
+replace() {
+    local dest=$1
+    if exists "$dest"; then
+        safe_file "$dest"
+        if [[ $(/usr/bin/stat -f '%g %Lp' "$dest") == "$GROUP 644" ]] &&
+                printf '%s\n' "$2" | /usr/bin/cmp -s "$dest" -; then return 0; fi
+    fi
+    temp_next_to "$dest"
+    printf '%s\n' "$2" > "$SCRATCH"
+    /usr/sbin/chown "$OWNER:$GROUP" "$SCRATCH"
+    /bin/chmod 644 "$SCRATCH"
+    /bin/mv -f "$SCRATCH" "$dest"
+    SCRATCH=
+}
+
+require_text() {
+    # shellcheck disable=SC2094
+    LC_ALL=C /usr/bin/tr -d '\000' < "$1" | /usr/bin/cmp -s "$1" - ||
+        die "Refusing to edit a file containing NUL bytes: $1."
+}
+
+start_edit() {
+    local dest=$1
+    temp_next_to "$dest"
+    if exists "$dest"; then
+        safe_file "$dest"
+        require_text "$dest"
+        /bin/cp -p "$dest" "$SCRATCH"
+    else
+        /usr/sbin/chown "$OWNER:$GROUP" "$SCRATCH"
+        /bin/chmod 644 "$SCRATCH"
+    fi
+}
+
+commit_edit() {
+    local dest=$1 backup
+    if [[ -f $dest ]] && /usr/bin/cmp -s "$dest" "$SCRATCH"; then
+        /bin/rm -f "$SCRATCH"
+    else
+        if [[ -f $dest ]]; then
+            backup=$dest.mac-workspace.$(/bin/date -u +%Y%m%dT%H%M%SZ).$$.$RANDOM
+            (set -C; : > "$backup") || die "Cannot reserve backup $backup."
+            /bin/cp -p "$dest" "$backup"
+        fi
+        /bin/mv -f "$SCRATCH" "$dest"
+    fi
+    SCRATCH=
+}
+
+read_record() {
+    record_kind='' record_target=''
+    if ! exists "$1"; then return 1; fi
+    safe_file "$1"
+    IFS=$'\t' read -r record_kind record_target < "$1" || die "Invalid state file: $1."
+    [[ $record_kind == added || $record_kind == existing ]] || die "Invalid state file: $1."
+}
+
+record() {
+    local file=$1 ownership=$2 target=$3
+    if read_record "$file"; then
+        [[ $record_target == "$target" ]] || die "Conflicting saved configuration at $file."
+        return
+    fi
+    replace "$file" "$ownership"$'\t'"$target"
+}
+
+synthetic_scan() {
+    local key=$1 target=$2 file result
+    matching=0
+    if exists "$ETC/synthetic.d"; then safe_dir "$ETC/synthetic.d"; fi
+    for file in "$SYNTH" "$ETC"/synthetic.d/*; do
+        exists "$file" || continue
+        safe_file "$file"
+        result=$(/usr/bin/awk -v key="$key" -v target="$target" '
+            /^[[:space:]]*#/ { next }
+            tolower($1) == tolower(key) {
+                if ($0 == key "\t" target) good++
+                else bad++
+            }
+            END { if (bad) print "conflict"; else print good+0 }
+        ' "$file")
+        [[ $result != conflict ]] || die "Conflicting synthetic mapping for /$key in $file."
+        matching=$((matching + result))
+    done
+    (( matching <= 1 )) || die "Multiple synthetic mappings for /$key."
+}
+
+root_link() {
+    local key=$1 target=$2 actual
+    [[ -L $ROOT/$key ]] || return 1
+    actual=$(/usr/bin/readlink "$ROOT/$key") || return 1
+    [[ $actual == "$target" || $actual == "/$target" ]]
+}
+
+synthetic_check() {
+    synthetic_scan "$1" "$2"
+    if exists "$ROOT/$1" && ! root_link "$1" "$2"; then
+        [[ $1 == home && -d $ROOT/home && ! -L $ROOT/home ]] ||
+            die "Something other than the expected link exists at /$1."
+    fi
+    if read_record "$STATE/synthetic.$1"; then
+        [[ $record_target == "$2" ]] || die "Conflicting saved configuration for /$1."
+    fi
+}
+
+synthetic_install() {
+    local key=$1 target=$2
+    synthetic_check "$key" "$target"
+    if (( matching )); then
+        record "$STATE/synthetic.$key" existing "$target"
+        say "/$key: synthetic mapping already correct."
+    else
+        record "$STATE/synthetic.$key" added "$target"
+        start_edit "$SYNTH"
+        {
+            # Insert before an unterminated original so none of its bytes need changing.
+            if [[ -s $SYNTH && -n $(/usr/bin/tail -c 1 "$SYNTH") ]]; then
+                printf '%s\t%s\n' "$key" "$target"
+                /bin/cat "$SYNTH"
+            else
+                if [[ -f $SYNTH ]]; then /bin/cat "$SYNTH"; fi
+                printf '%s\t%s\n' "$key" "$target"
+            fi
+        } > "$SCRATCH"
+        commit_edit "$SYNTH"
+        if [[ $key == home ]] && root_link home "$HOME_TARGET"; then
+            say '/home: synthetic mapping added for future boots.'
+        else
+            say "/$key: synthetic mapping added; reboot needed."
+        fi
+    fi
+}
+
+synthetic_remove() {
+    local entry=$1 key expected line complete
+    key=${entry##*/synthetic.}
+    safe_name "$key" || die "Invalid synthetic state filename: $entry."
+    read_record "$entry"
+    [[ $record_kind == added ]] || return 0
+    case $key in
+        home) [[ $record_target == "$HOME_TARGET" ]] || die 'Invalid saved home mapping.';;
+        *) if [[ $record_target != Volumes/* ]] || ! safe_name "${record_target#Volumes/}"; then die 'Invalid saved workspace mapping.'; fi;;
+    esac
+    [[ -f $SYNTH ]] || return 0
+    expected=$key$'\t'$record_target
+    safe_file "$SYNTH"
+    # Identical duplicates cannot be attributed to this tool.
+    [[ $(/usr/bin/awk -v expected="$expected" '$0 == expected { n++ } END { print n+0 }' "$SYNTH") == 1 ]] || return 0
+    start_edit "$SYNTH"
+    while complete=; IFS= read -r line && complete=1 || [[ -n $line ]]; do
+        if [[ $line != "$expected" ]]; then emit_line; fi
+    done < "$SYNTH" > "$SCRATCH"
+    commit_edit "$SYNTH"
+    say "/$key: tool-added mapping removed; reboot needed."
+}
+
+emit_line() {
+    printf '%s' "$line"
+    if [[ -n $complete ]]; then printf '\n'; fi
+}
+
+home_user() {
+    local attr disk_home uid
+    [[ $1 =~ ^[A-Za-z_][A-Za-z0-9._-]*$ && $1 != root ]] || die 'Invalid home account name.'
+    uid=$(/usr/bin/id -u "$1") && [[ $uid =~ ^[0-9]+$ && $uid != 0 ]] || die "Invalid user: $1."
+    attr=$(/usr/bin/dscl . -read "/Users/$1" NFSHomeDirectory) || die "Cannot read the home directory of $1."
+    user_home=${attr#NFSHomeDirectory: }
+    [[ $user_home == /Users/?* && $user_home != *[$'\r\n\t']* ]] || die "Invalid home directory for $1."
+    disk_home=$(cd -P -- "$ROOT$user_home" && pwd -P) || die "Cannot resolve the home directory of $1."
+    [[ $disk_home == "$ROOT$user_home" && $(/usr/bin/stat -f %u "$disk_home") == "$uid" ]] ||
+        die "The home directory of $1 is not an owned directory under /Users."
+}
+
+get_user_config() {
+    safe_file "$STATE/home-user"
+    user=$(/bin/cat "$STATE/home-user")
+    [[ $user =~ ^[A-Za-z_][A-Za-z0-9._-]*$ && $user != root ]] || die 'Invalid saved home account.'
+}
+
+auto_scan() {
+    auto_state=inactive
+    if ! exists "$AUTO"; then return 0; fi
+    safe_file "$AUTO"
+    auto_state=$(/usr/bin/awk -v stock="$STOCK" '
+        $1 == "/home" {
+            $1 = $1
+            if ($0 == stock) good++
+            else bad++
+        }
+        END { if (bad || good > 1) print "conflict"; else if (good) print "stock"; else print "inactive" }
+    ' "$AUTO")
+}
+
+od_value() { printf '%s' "$1" | /usr/bin/plutil -extract "$2" raw -o - - 2>/dev/null; }
+
+od_scan() {
+    local listing count i j names first_name record_name matched meta info metas infos
+    listing=$(/usr/bin/dscl -plist . -readall /Automount "$OD_NAME" "$OD_META" "$OD_INFO" 2>/dev/null) || return 1
+    count=$(printf '%s' "$listing" | /usr/bin/plutil -p - 2>/dev/null | /usr/bin/awk '
+        NR == 1 { array = ($0 == "[") }
+        /^  [0-9]+ => \{/ { n++ }
+        END { if (!array) exit 1; print n+0 }
+    ') || return 1
+    home_record=absent
+    home_meta_present=false
+    for ((i=0; i<count; i++)); do
+        names=$(od_value "$listing" "$i.$OD_NAME") || return 1
+        [[ $names =~ ^[1-9][0-9]*$ ]] || return 1
+        matched=false
+        for ((j=0; j<names; j++)); do
+            record_name=$(od_value "$listing" "$i.$OD_NAME.$j") || return 1
+            case $record_name in /home|'/home,'*) matched=true;; esac
+        done
+        if [[ $matched == true ]]; then
+            first_name=$(od_value "$listing" "$i.$OD_NAME.0") || return 1
+            metas=$(od_value "$listing" "$i.$OD_META" || printf '0')
+            infos=$(od_value "$listing" "$i.$OD_INFO" || printf '0')
+            info=$(od_value "$listing" "$i.$OD_INFO.0" || :)
+            meta=$(od_value "$listing" "$i.$OD_META.0" || :)
+            if [[ $home_record != absent || $names != 1 || $first_name != /home ]]; then
+                home_record=foreign
+            elif [[ $metas == 1 && $meta == auto_master && $infos == 1 && $info == -null ]]; then
+                home_record=complete
+            elif [[ $metas == 0 && ( $infos == 0 || ( $infos == 1 && $info == -null ) ) ]]; then
+                home_record=partial
+            elif [[ $metas == 1 && $meta == auto_master && $infos == 0 ]]; then
+                home_record=partial
+                home_meta_present=true
+            else
+                home_record=foreign
+            fi
+        fi
+    done
+}
+
+autofs_active() {
+    local mounts
+    mounts=$(/sbin/mount) || die 'Cannot inspect mounts.'
+    /usr/bin/awk -v root="$ROOT" '
+        index($0, " on " root "/home (autofs,") ||
+        index($0, " on " root "/home (autofs)") ||
+        index($0, " on " root "/System/Volumes/Data/home (autofs,") ||
+        index($0, " on " root "/System/Volumes/Data/home (autofs)") { found=1 }
+        END { exit !found }
+    ' <<< "$mounts"
+}
+
+home_link_check() {
+    local path=$HOME_BASE/$user
+    if exists "$HOME_BASE"; then safe_dir "$HOME_BASE"; fi
+    if exists "$path"; then
+        [[ -L $path && $(/usr/bin/readlink "$path") == "$user_home" ]] ||
+            die "Conflicting path /System/Volumes/Data/home/$user; not changed."
+    fi
+    if read_record "$STATE/home-link"; then
+        [[ $record_target == "$user_home" ]] || die 'The configured home directory has changed.'
+    fi
+}
+
+refresh_home_mount() {
+    local i
+    for ((i=0; i<=3; i++)); do
+        if [[ $i -ne 0 || ${2-} != force ]]; then
+            if autofs_active; then
+                if [[ $1 != clear ]]; then return 0; fi
+            elif [[ $1 != mounted ]]; then
+                return 0
+            fi
+        fi
+        (( i < 3 )) || return 1
+        /usr/sbin/automount -vc >/dev/null 2>&1 || :
+        /bin/sleep 1
+    done
+}
+
+install_home() {
+    local reload=''
+    if [[ $home_record == complete ]]; then
+        record "$STATE/home-record" existing /home
+    else
+        record "$STATE/home-record" added /home
+        if [[ $home_record == absent ]]; then
+            /bin/rm -f "$STATE/home-ready"
+            /usr/bin/dscl . -create "$OD_HOME" || die 'Cannot create the local /home record; rerun setup.'
+        elif [[ $home_meta_present == true ]]; then
+            /usr/bin/dscl . -delete "$OD_HOME" "$OD_META" || die 'Cannot reset the incomplete /home record; rerun setup.'
+        fi
+        # Set the map only after the null entry is ready; a partial record stays inert.
+        if ! /usr/bin/dscl . -create "$OD_HOME" "$OD_INFO" -null ||
+                ! /usr/bin/dscl . -create "$OD_HOME" "$OD_META" auto_master; then
+            die 'Cannot complete the local /home record; rerun setup.'
+        fi
+        if ! od_scan || [[ $home_record != complete ]]; then
+            die 'Could not verify the local /home record; rerun setup after inspecting Open Directory.'
+        fi
+        reload=force
+    fi
+    replace "$STATE/home-ready" complete
+    refresh_home_mount clear "$reload" ||
+        die '/home autofs is still mounted (possibly busy). The override was kept; rerun setup after reboot.'
+    home_link_check
+    ensure_dir "$HOME_BASE"
+    if exists "$HOME_BASE/$user"; then
+        record "$STATE/home-link" existing "$user_home"
+    else
+        record "$STATE/home-link" added "$user_home"
+        /bin/ln -s "$user_home" "$HOME_BASE/$user"
+    fi
+}
+
+preflight() {
+    local volume=$1 link=$2 home=$3 user=$4
+    safe_etc
+    safe_support
+    safe_name "$volume" || die 'Invalid volume name.'
+    if [[ -n $link ]]; then
+        safe_name "$link" && [[ $link != home ]] || die 'Invalid root link.'
+        synthetic_check "$link" "Volumes/$volume"
+        if (( matching )); then say "/$link: existing synthetic mapping is correct."
+        else say "/$link: would add a synthetic mapping (reboot needed)."; fi
+    fi
+    if [[ $home == true ]]; then
+        home_user "$user"
+        synthetic_check home "$HOME_TARGET"
+        if exists "$STATE/home-user"; then
+            safe_file "$STATE/home-user"
+            [[ $(/bin/cat "$STATE/home-user") == "$user" ]] || die 'The home link is configured for another user.'
+        fi
+        safe_dir "$ROOT/System"
+        safe_dir "$ROOT/System/Volumes"
+        safe_dir "$DATA"
+        auto_scan
+        [[ $auto_state != conflict ]] || die 'Unfamiliar active /home entry in auto_master; not changed.'
+        od_scan || die 'Cannot read local Open Directory automount records; no changes made.'
+        case $home_record in
+            foreign) die 'Conflicting local Open Directory /home record; not changed.';;
+            partial)
+                if exists "$STATE/home-ready" || ! read_record "$STATE/home-record" || [[ $record_kind != added ]]; then
+                    die 'An incomplete local Open Directory /home record already exists; not changed.'
+                fi;;
+        esac
+        if ! autofs_active; then home_link_check; fi
+        if (( matching )); then say '/home: existing synthetic mapping is correct.'
+        elif root_link home "$HOME_TARGET"; then say '/home: would add a synthetic mapping for future boots.'
+        else say '/home: would add a synthetic mapping (reboot needed).'; fi
+    fi
+}
+
+install_paths() {
+    local volume=$1 link=$2 home=$3 user=$4
+    preflight "$volume" "$link" "$home" "$user" >/dev/null
+    ensure_dir "$STATE"
+    if [[ -n $link ]]; then synthetic_install "$link" "Volumes/$volume"; fi
+    [[ $home == true ]] || return 0
+    replace "$STATE/home-user" "$user"
+    synthetic_install home "$HOME_TARGET"
+    install_home
+    home_status
+}
+
+show_synthetic() {
+    local key=$1 target=$2
+    synthetic_scan "$key" "$target"
+    if (( matching == 0 )); then
+        if [[ $key == work ]] && ! exists "$ROOT/$key" && ! exists "$STATE/synthetic.$key"; then
+            say '/work: not configured.'
+            return 0
+        fi
+        say "/$key: broken (missing synthetic mapping)."
+        return 1
+    elif root_link "$key" "$target"; then
+        if [[ ! -d $ROOT/$target ]]; then
+            say "/$key: broken (link target /$target is missing)."
+            return 1
+        fi
+        say "/$key: link OK (/$target)."
+    elif ! exists "$ROOT/$key"; then
+        say "/$key: pending reboot."
+    else
+        say "/$key: broken (unexpected path at root)."
+        return 1
+    fi
+}
+
+home_status() {
+    if ! od_scan; then
+        say '/home: could not check local Open Directory records with current access.'
+        return 0
+    fi
+    if ! exists "$STATE/home-user"; then
+        if [[ $home_record == complete ]]; then
+            show_synthetic home "$HOME_TARGET" || return 1
+            say '/home: local Open Directory override present; no managed user link configured.'
+        else
+            say '/home: not configured by mac-workspace.'
+        fi
+        return 0
+    fi
+    get_user_config
+    home_user "$user"
+    auto_scan
+    if [[ $auto_state == conflict || $home_record != complete ]] || autofs_active; then
+        say '/home: broken (override missing or conflicting, or autofs is still mounted).'
+        return 1
+    fi
+    if [[ ! -L $HOME_BASE/$user || $(/usr/bin/readlink "$HOME_BASE/$user") != "$user_home" ]]; then
+        say "/home/$user: broken (missing or wrong persistent link)."
+        return 1
+    fi
+    say '/home: local Open Directory override active.'
+    if ! show_synthetic home "$HOME_TARGET"; then return 1; fi
+    if exists "$ROOT/home"; then
+        if ! root_link home "$HOME_TARGET" &&
+            [[ ! -L $ROOT/home/$user || $(/usr/bin/readlink "$ROOT/home/$user") != "$user_home" ]]; then
+            say "/home/$user: broken (not visible at /home)."
+            return 1
+        fi
+        say "/home/$user: link OK; no reboot needed for /home."
+    fi
+}
+
+paths_status() {
+    local rc=0 entry key target=Volumes/workspace
+    safe_etc
+    safe_support
+    if read_record "$STATE/synthetic.work"; then target=$record_target; fi
+    (show_synthetic work "$target") || rc=1
+    for entry in "$STATE"/synthetic.*; do
+        exists "$entry" || continue
+        key=${entry##*/synthetic.}
+        case $key in work|home) continue;; esac
+        safe_name "$key" || die "Invalid saved link: $key."
+        read_record "$entry"
+        (show_synthetic "$key" "$record_target") || rc=1
+    done
+    home_status || rc=1
+    return "$rc"
+}
+
+uninstall_plan() {
+    safe_support
+    say 'Dry run; no changes or sudo.'
+    if exists "$STATE/home-user"; then
+        say 'Would remove the unchanged tool-added home link and local directory records, then reload automount.'
+    fi
+    if [[ -d $STATE ]]; then say 'Would remove unchanged tool-added synthetic mappings and remove state last.'; fi
+    say 'Volumes and keychain items would be kept.'
+}
+
+uninstall_home() {
+    local user='' changed=false expected=either
+    get_user_config
+    od_scan || die 'Cannot inspect Open Directory records; state was kept for retry.'
+    if [[ $home_record == foreign ]] || { [[ $home_record == partial ]] && exists "$STATE/home-ready"; }; then
+        changed=true
+    fi
+    if read_record "$STATE/home-link" && [[ $record_kind == added ]]; then
+        if [[ $changed == true ]] && autofs_active; then
+            say "Tool-added /home/$user link is hidden by autofs; left in place."
+        else
+            if [[ $home_record == absent ]] && autofs_active; then
+                die 'The /home override is missing and autofs hides the tool-added link. Rerun setup --home first, then uninstall.'
+            fi
+            refresh_home_mount clear || die 'Home autofs still hides the tool-added link; retry uninstall when it is accessible.'
+            safe_dir "$ROOT/System"
+            safe_dir "$ROOT/System/Volumes"
+            safe_dir "$DATA"
+            if exists "$HOME_BASE"; then safe_dir "$HOME_BASE"; fi
+            if [[ -L $HOME_BASE/$user && $(/usr/bin/readlink "$HOME_BASE/$user") == "$record_target" ]]; then
+                /bin/rm "$HOME_BASE/$user"
+            fi
+        fi
+        /bin/rm "$STATE/home-link"
+    fi
+    if [[ $changed == true ]]; then
+        say 'Local /home record changed; not removed.'
+    elif read_record "$STATE/home-record" && [[ $record_kind == added ]]; then
+        if [[ $home_record != absent ]]; then
+            /usr/bin/dscl . -delete "$OD_HOME" || die 'Cannot delete the local /home override; rerun uninstall.'
+        fi
+        auto_scan
+        if [[ $auto_state == stock ]]; then expected=mounted; fi
+        refresh_home_mount "$expected" force || die 'Stock /home autofs was not restored; rerun uninstall.'
+    fi
+    /bin/rm -f "$STATE/home-link" "$STATE/home-record" "$STATE/home-ready" "$STATE/home-user"
+}
+
+uninstall_paths() {
+    local entry
+    safe_etc
+    safe_support
+    if exists "$STATE/home-user"; then uninstall_home; fi
+    for entry in "$STATE"/synthetic.*; do
+        exists "$entry" || continue
+        synthetic_remove "$entry"
+        /bin/rm "$entry"
+    done
+    for entry in "$STATE"/.mac-workspace.* "$STATE"/volume.* "$STATE"/ownership.*; do
+        [[ -f $entry && ! -L $entry ]] || continue
+        safe_file "$entry"
+        /bin/rm "$entry"
+    done
+    if [[ -d $STATE ]]; then /bin/rmdir "$STATE"; fi
+    say 'Uninstalled mac-workspace settings. Volumes and keychain items were kept.'
+}
+
+case ${1-} in
+    preflight|paths-status|uninstall-plan)
+        action=$1
+        shift
+        case $action in
+            preflight) preflight "$@";;
+            paths-status) paths_status;;
+            uninstall-plan) uninstall_plan;;
+        esac
+        exit
+        ;;
+esac
+if [[ $EUID -ne 0 ]]; then die 'This operation needs root.'; fi
+case ${1-} in
+    prepare-operation-lock)
+        safe_support
+        ensure_lock "$OP_LOCK"
+        ;;
+    record-volume)
+        safe_support
+        ensure_dir "$STATE"
+        safe_name "$2" || die 'Invalid volume name.'
+        ownership=existing
+        if [[ $3 == true ]]; then ownership=added; fi
+        record "$STATE/volume.$2" "$ownership" "$4"
+        ;;
+    record-ownership)
+        safe_support
+        ensure_dir "$STATE"
+        safe_name "$2" || die 'Invalid volume name.'
+        record "$STATE/ownership.$2" added "$3"
+        ;;
+    finish-ownership)
+        safe_support
+        safe_name "$2" || die 'Invalid volume name.'
+        safe_file "$STATE/ownership.$2"
+        /bin/rm "$STATE/ownership.$2"
+        ;;
+    install) shift; install_paths "$@";;
+    uninstall) uninstall_paths;;
+    *) die 'Invalid filesystem operation.';;
+esac
+ROOT_CODE
+}
+
+main() {
+    local action=${1-status} name=workspace link='' quota='' with_home=false dry_run=false
+    local state_dir test_root='' target_user='' target_uid='' container uuid device roles encrypted encrypting filesystem mounted
+    local kind='Encrypted Volume Password' keychain=/Library/Keychains/System.keychain item metadata
+    pending_warning=''
+    export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+    unset CDPATH
+    if [[ -n ${MAC_WORKSPACE_TEST_ROOT-} ]]; then
+        [[ $EUID -ne 0 ]] || die 'Test mode is not permitted as root.'
+        test_root=$MAC_WORKSPACE_TEST_ROOT
+        [[ $test_root == /* && $test_root != / && -d $test_root/bin &&
+           $(cd -P -- "$test_root" && pwd -P) == "$test_root" &&
+           $(/usr/bin/stat -f %u "$test_root") == "$EUID" ]] || die 'Invalid test root.'
+        export PATH=$test_root/bin:$PATH
+        keychain=$test_root$keychain
+    fi
+    state_dir=$test_root/Library/Application\ Support/mac-workspace
+    if (( $# )); then shift; fi
+    case $action in
+        setup)
+            while (( $# )); do
+                case $1 in
+                    --name|--link|--quota)
+                        (( $# >= 2 )) && [[ -n $2 && $2 != -* ]] || die "Missing argument for $1."
+                        case $1 in
+                            --name) name=$2;;
+                            --link) link=${2#/}; [[ -n $link ]] || die 'A root link name is required.';;
+                            --quota) quota=$2;;
+                        esac
+                        shift;;
+                    --home) with_home=true;;
+                    --dry-run) dry_run=true;;
+                    *) die "Unknown setup option: $1";;
+                esac
+                shift
+            done
+            if [[ -n $link ]]; then
+                valid_name "$link" || die 'Invalid root link name.'
+                case $(printf '%s' "$link" | /usr/bin/tr '[:upper:]' '[:lower:]') in
+                    users|system|library|volumes|applications|home|etc|var|tmp|private|usr|bin|sbin|opt|dev|cores|network|net|automount|developer|appleinternal|lost+found)
+                        die "Reserved root link name: $link.";;
+                esac
+            fi
+            if [[ $EUID -eq 0 ]]; then target_user=${SUDO_USER-}
+            else target_user=$(/usr/bin/id -un); fi
+            [[ $target_user =~ ^[A-Za-z_][A-Za-z0-9._-]*$ && $target_user != root ]] ||
+                die 'Run setup as the target user, not directly as root.'
+            target_uid=$(/usr/bin/id -u "$target_user") || die "Cannot resolve user $target_user."
+            [[ $target_uid =~ ^[1-9][0-9]*$ ]] || die 'Setup requires a non-root target user.'
+            ;;
+        encrypt|passphrase)
+            [[ $# -eq 1 ]] || die "$action requires exactly one volume name."
+            name=$1;;
+        uninstall)
+            if [[ $# -eq 1 && $1 == --dry-run ]]; then dry_run=true
+            elif (( $# )); then die 'uninstall only accepts --dry-run.'; fi;;
+        status|help|-h|--help)
+            (( $# == 0 )) || die "$action does not accept arguments.";;
+        *) die "Unknown command: $action (see mac-workspace help).";;
+    esac
+    valid_name "$name" || die 'Invalid volume name.'
+    case $action in
+        setup) trap report_pending_failure EXIT; setup;;
+        encrypt) trap report_pending_failure EXIT; encrypt_volume;;
+        passphrase) show_passphrase;;
+        uninstall)
+            if [[ $dry_run == true ]]; then worker uninstall-plan
+            else lock_operation; worker uninstall; fi;;
+        status) status;;
+        *) usage;;
+    esac
+}
+
+main "$@"

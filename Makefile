@@ -71,6 +71,7 @@ ensure-deps: | start-deps install-tools
 .PHONY: test
 test:
 	@python3 tests/test_shells.py
+	@python3 tests/test_mac_workspace.py
 
 .PHONY: init
 init: | ensure-deps

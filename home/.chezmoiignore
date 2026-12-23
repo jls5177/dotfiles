@@ -57,6 +57,7 @@ scripts/render-git
 .config/zsh/programming_excuses.zshrc
 .config/fish/conf.d/30-macos.fish
 scripts/fix-mac-file-limits.sh
+scripts/mac-workspace
 scripts/devdesk-authenticate
 scripts/master-amazon
 scripts/midway-authenticate

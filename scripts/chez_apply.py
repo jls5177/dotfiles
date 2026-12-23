@@ -2,6 +2,7 @@
 """Apply public and encrypted files independently, without exposing secrets."""
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,10 @@ import shutil
 import stat
 import subprocess
 import sys
+
+
+PROMPT = "[d]iff [o]verwrite [O]verwrite all [s]kip [S]kip all [q]uit"
+SHORTCUTS = dict(zip("doOsSq", ("diff", "overwrite", "overwrite all", "skip", "skip all", "quit")))
 
 
 def flags(include=(), exclude=()):
@@ -42,10 +47,25 @@ def external_backup(root, recorded):
                     raise ValueError("exact external removal exceeds the 4096-entry backup limit")
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(entry.path)
-                elif entry.path not in recorded:
+                else:
                     info = entry.stat(follow_symlinks=False)
-                    if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
-                        raise ValueError("exact external contains an unrecorded special file")
+                    previous = recorded.get(entry.path, {})
+                    expected = previous.get("contentsSHA256")
+                    if stat.S_ISLNK(info.st_mode):
+                        unchanged = (previous.get("type") == "symlink" and
+                                     hashlib.sha256(os.fsencode(os.readlink(entry.path))).hexdigest() == expected)
+                    elif stat.S_ISREG(info.st_mode):
+                        unchanged = False
+                        if previous.get("type") == "file" and expected:
+                            with open(entry.path, "rb") as file:
+                                digest = hashlib.sha256()
+                                for chunk in iter(lambda: file.read(128 * 1024), b""):
+                                    digest.update(chunk)
+                            unchanged = digest.hexdigest() == expected
+                    else:
+                        raise ValueError("exact external contains a special file")
+                    if unchanged:
+                        continue
                     size += info.st_size
                     if size > 64 * 1024 * 1024:
                         raise ValueError("exact external removal exceeds the 64 MiB backup limit")
@@ -101,7 +121,7 @@ def main():
         result = subprocess.run([*base, *args], stdout=subprocess.PIPE, check=True)
         return os.fsdecode(result.stdout)
 
-    failures = []
+    failures, skipped = [], []
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     snapshot = Path.home() / ".local/state/dotfiles/backup" / timestamp
     backed_up = 0
@@ -116,6 +136,8 @@ def main():
         command = [*base, "apply", "--no-tty", "--keep-going", *select]
         opts = ["--force" if force else "--error-on-conflict"]
         omitted, approved, candidates, changed = [], [], [], []
+        approved_dirs, recreated = [], set()
+        unresolved = False
         decision = ""
         directories = exact = None
         selected = [*selection, "--", *targets] if targets else selection
@@ -131,9 +153,11 @@ def main():
                     present = os.path.lexists(path)
                     known = str(path) in recorded
                     try:
-                        if present and path.is_dir() and not path.is_symlink():
-                            if directories is None:
-                                directories = {item["absolute"] for item in managed("dirs").values()}
+                        is_dir = present and not path.is_symlink() and path.is_dir()
+                        if (is_dir or (not present and known)) and directories is None:
+                            directories = {item["absolute"] for item in managed("dirs").values()}
+                        restores_dir = directories is not None and str(path) in directories and state[1] != "D"
+                        if is_dir:
                             if state[1] == "D":
                                 if exact is None:
                                     exact = {Path(item["absolute"]) for item in managed("externals").values()
@@ -148,17 +172,21 @@ def main():
                     except (OSError, ValueError) as error:
                         print(f"dotfiles: {relative}: {error}", file=sys.stderr)
                         omitted.append(path)
+                        unresolved = True
                         continue
 
                     if known and state[0] != " " and not force:
-                        choice = decision
+                        # Recreating an approved missing directory also restores
+                        # its missing children, but never overwrites a present child.
+                        choice = ("overwrite" if not present and not recreated.isdisjoint(path.parents)
+                                  else decision)
                         while tty and not choice:
-                            print(f"dotfiles: {relative} has local changes [diff/overwrite/overwrite all/skip/skip all/quit]: ",
+                            print(f"dotfiles: {relative} has local changes {PROMPT}: ",
                                   end="", file=sys.stderr, flush=True)
                             answer = sys.stdin.readline()
-                            if not answer or answer.strip() == "quit":
+                            choice = SHORTCUTS.get(answer.strip(), answer.strip())
+                            if not answer or choice == "quit":
                                 sys.exit("dotfiles: apply stopped by request.")
-                            choice = answer.strip()
                             if choice == "diff":
                                 subprocess.run([*base, "diff", "--no-tty", *select, "--recursive=false",
                                                 "--", str(path)], check=False)
@@ -168,9 +196,18 @@ def main():
                         if choice in ("overwrite all", "skip all"):
                             decision = choice
                         if choice.startswith("overwrite"):
-                            approved.append(path)
+                            if restores_dir and (is_dir or not present):
+                                approved_dirs.append(path)
+                                if not present:
+                                    recreated.add(path)
+                            else:
+                                approved.append(path)
                         else:
-                            print(f"dotfiles: leaving local changes to {relative}", file=sys.stderr)
+                            if choice in ("skip", "skip all"):
+                                skipped.append(str(relative))
+                            else:
+                                print(f"dotfiles: leaving local changes to {relative}", file=sys.stderr)
+                                unresolved = True
                             omitted.append(path)
                             continue
                     if present and (path.is_symlink() or path.is_file()) and (not known or force or path in approved):
@@ -194,8 +231,10 @@ def main():
                 if subprocess.run([*command, *options, *paths], env=env).returncode:
                     failures.append(label)
 
-            if omitted:
+            if unresolved:
                 failures.append(label)
+            if approved_dirs:
+                run(["--recursive=false", "--", *map(str, approved_dirs)], ["--force"])
             skips = [*omitted, *approved]
             if targets and "--source-path" not in selection:
                 remaining = [target for target in targets if not any(
@@ -210,8 +249,8 @@ def main():
             print(f"dotfiles: {label}: {error}", file=sys.stderr)
             failures.append(label)
 
-    recorded = {os.path.abspath(path) for path in json.loads(
-        capture("state", "get-bucket", "--bucket=entryState", "--no-tty"))}
+    recorded = {os.path.abspath(path): entry for path, entry in json.loads(
+        capture("state", "get-bucket", "--bucket=entryState", "--no-tty")).items()}
     public_select = requested - {"encrypted", "scripts"}
     if not requested or public_select:
         apply("public targets", sorted(public_select), exclude | {"encrypted", "scripts"}, public=True)
@@ -222,6 +261,8 @@ def main():
         apply("hooks", ["scripts"], exclude | {"encrypted"}, hooks=True)
     if snapshot.exists():
         print(f"dotfiles: backup of pre-existing files ({backed_up} complete): {snapshot}", file=sys.stderr)
+    if skipped:
+        print("dotfiles: skipped by request: " + ", ".join(skipped), file=sys.stderr)
     if failures:
         sys.exit("dotfiles: apply left work unfinished in: " + ", ".join(dict.fromkeys(failures)) +
                  ". Inspect make status before retrying.")
@@ -230,5 +271,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        print("\ndotfiles: apply interrupted.", file=sys.stderr)
+        sys.exit(130)
     except (OSError, ValueError, subprocess.CalledProcessError, StopIteration) as error:
         sys.exit(f"dotfiles: could not prepare apply: {error}")

@@ -95,7 +95,8 @@ class Isolated(unittest.TestCase):
                     break
                 output += chunk
                 while sent < len(answers) and output.count(prompt) > sent:
-                    os.write(fd, answers[sent].encode() + b"\r")
+                    answer = answers[sent]
+                    os.write(fd, b"\x03" if answer == "\x03" else answer.encode() + b"\r")
                     sent += 1
             else:
                 os.killpg(pid, signal.SIGKILL)
@@ -200,6 +201,78 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
         paths = list((self.home / ".local/state/dotfiles/backup").glob("*/.oh-my-zsh/plugins/fig/user-file"))
         self.assertEqual([path.read_text() for path in paths], ["my custom plugin\n"])
 
+    def test_pruning_backs_up_edited_recorded_files_only(self):
+        obsolete = self.exact_external()
+        external = self.source / ".chezmoiexternal.toml"
+        config = external.read_text()
+        external.unlink()
+        old = self.source / "dot_oh-my-zsh/plugins/fig"
+        old.mkdir(parents=True)
+        for name in ("edited", "unchanged"):
+            (old / name).write_text("managed\n")
+        self.wrapper("apply")
+        (obsolete / "edited").write_text("local edit\n")
+        shutil.rmtree(old.parent.parent)
+        external.write_text(config)
+        self.wrapper("apply")
+        self.assertFalse(obsolete.exists())
+        backups = self.home / ".local/state/dotfiles/backup"
+        self.assertEqual([p.read_text() for p in backups.glob("*/.oh-my-zsh/plugins/fig/edited")],
+                         ["local edit\n"])
+        self.assertFalse(list(backups.glob("*/.oh-my-zsh/plugins/fig/unchanged")))
+
+    def test_approved_directory_keeps_pending_child_changes(self):
+        root = self.source / "private_dot_example"
+        root.mkdir()
+        (root / "child").write_text("first\n")
+        self.wrapper("apply")
+        dest = self.home / ".example"
+        dest.chmod(0o755)
+        (root / "child").write_text("second\n")
+        self.tty(BASH, self.repo / "scripts/chez.sh", "apply",
+                 answers=("overwrite",), prompt=b"[q]uit")
+        self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o700)
+        self.assertEqual((dest / "child").read_text(), "second\n")
+        shutil.rmtree(dest)
+        (root / "child").write_text("restored\n")
+        self.tty(BASH, self.repo / "scripts/chez.sh", "apply", answers=("o",), prompt=b"[q]uit")
+        self.assertEqual((dest / "child").read_text(), "restored\n")
+
+    def test_deliberate_skip_succeeds_runs_hooks_and_prompts_again(self):
+        second = self.source / "dot_second"
+        second.write_text("managed second\n")
+        self.wrapper("apply")
+        for name in (".public", ".second"):
+            (self.home / name).write_text("local\n")
+        (self.source / "run_after_marker").write_text('#!/bin/sh\ntouch "$HOME/hook-ran"\n')
+        for answers in (("s", "skip"), ("S",)):
+            code, output = self.tty(BASH, self.repo / "scripts/chez.sh", "apply",
+                                    answers=answers, prompt=b"[q]uit", check=False)
+            self.assertEqual(code, 0, output)
+            self.assertEqual(output.count("skipped by request:"), 1)
+            self.assertIn(".public, .second", output)
+            self.assertTrue((self.home / "hook-ran").exists())
+        (self.home / "hook-ran").unlink()
+        result = self.wrapper("apply", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.home / "hook-ran").exists())
+        (self.home / ".public").write_text("public file\n")
+        (self.home / ".second").write_text("managed second\n")
+        _, output = self.tty(BASH, self.repo / "scripts/chez.sh", "apply")
+        self.assertNotIn("has local changes", output)
+
+    def test_prompt_shortcuts_and_interrupt(self):
+        self.wrapper("apply")
+        (self.home / ".public").write_text("edit\n")
+        script = self.repo / "scripts/chez.sh"
+        for answers, expected in ((("\x03",), 130), (("q",), 1), (("d", "O"), 0)):
+            code, output = self.tty(BASH, script, "apply", answers=answers,
+                                    prompt=b"[q]uit", check=False)
+            self.assertEqual(code, expected, output)
+            self.assertIn("[d]iff [o]verwrite [O]verwrite all [s]kip [S]kip all [q]uit", output)
+            self.assertNotIn("Traceback", output)
+        self.assertEqual((self.home / ".public").read_text(), "public file\n")
+
     def test_oversize_external_removal_is_skipped_without_blocking_other_targets(self):
         obsolete = self.exact_external()
         large = obsolete / "large"
@@ -220,7 +293,7 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
         self.encrypt(self.source / "encrypted_dot_z-later-secret.age", self.new_value)
         (self.source / "run_after_marker").write_text('#!/bin/sh\ntouch "$HOME/hook-ran"\n')
         code, output = self.tty(BASH, self.repo / "scripts/chez.sh", "apply",
-                                answers=("quit",), prompt=b"/quit", check=False)
+                                answers=("quit",), prompt=b"[q]uit", check=False)
         self.assertNotEqual(code, 0, output)
         self.assertIn("stopped", output)
         for path in (".z-later", ".z-later-secret", "hook-ran"):
@@ -272,6 +345,21 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
         self.assertEqual(source.read_bytes(), previous)
         self.assertFalse(list(source.parent.glob(".save-secret.*")))
 
+    def test_save_secret_names_map_to_original_or_leave_nothing(self):
+        for name in ("readonly_tok", "private_x/value", ".dot_file", "literal_x/value", "dot_file"):
+            with self.subTest(name=name):
+                path = self.home / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("synthetic secret\n")
+                before = set(self.source.rglob("*"))
+                result = self.command("make", "save-secret", f"FILE={path}", cwd=self.repo, check=False)
+                additions = set(self.source.rglob("*")) - before
+                if result.returncode:
+                    self.assertFalse(additions)
+                else:
+                    saved, = (candidate for candidate in additions if candidate.is_file())
+                    self.assertEqual(self.raw("target-path", saved).stdout.strip(), str(path))
+
     def test_backup_with_symlinked_home(self):
         actual = self.home
         alias = self.base / "home-alias"
@@ -321,7 +409,7 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
                   "  config_state: {headless: true, minimal: false}\n  osid: darwin\n")
         self.cfg.write_text(legacy)
         code, output = self.tty(BASH, self.repo / "scripts/chez.sh", "apply",
-                                answers=("overwrite all",), prompt=b"/quit")
+                                answers=("overwrite all",), prompt=b"[q]uit")
         self.assertEqual(code, 0)
         self.assertIn("migrating saved configuration", output)
         self.assertNotIn("TEST_AGE_PROMPT", output)
@@ -354,7 +442,7 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
             'test -f "$HOME/.other-secret"\necho after >> "$HOME/apply-order"\n')
         self.env["TERM"] = "dumb"
         rc, output = self.tty(BASH, self.repo / "scripts/chez.sh", "apply",
-                              answers=("diff", "skip"), prompt=b"/quit", check=False)
+                              answers=("diff", "skip"), prompt=b"[q]uit", check=False)
         self.assertNotEqual(rc, 0, output)
         self.assertIn("reviewer public edit", output)
         self.assertIn("public", output)

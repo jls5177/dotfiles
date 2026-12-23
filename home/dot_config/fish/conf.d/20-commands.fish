@@ -29,6 +29,10 @@ alias vscr 'code --reuse-window'
 alias vscc 'code --copy-file'
 alias vscg 'code --goto'
 
+function git-backup
+    dotfiles-helper git git-backup $argv
+end
+
 for operation in add reset::head log diff ignore restore clean stash::show cherry::pick ignore::update ignore::get ignore::list ignore::clean
     set -l helper "forgit::$operation"
     function $helper --inherit-variable helper

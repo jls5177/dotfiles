@@ -37,7 +37,8 @@ class ShellTests(unittest.TestCase):
         }
         for key in ("ASK", "DOTFILES_SHELL", "DOTFILES_MINIMAL", "GITHUB_USER",
                     "FORGIT_NO_ALIASES", "PYENV_ROOT", "CONDA_PREFIX",
-                    "NONINTERACTIVE", "CI", "BASH_ENV", "MAKEFLAGS", "MFLAGS"):
+                    "NONINTERACTIVE", "CI", "BASH_ENV", "MAKEFLAGS", "MFLAGS",
+                    "VAULT_ADDR", "VAULT_CACERT", "HOMEBREW_PREFIX"):
             self.env.pop(key, None)
         self.cfg = self.base / "config.json"
         self.data = {}
@@ -70,6 +71,7 @@ class ShellTests(unittest.TestCase):
         override = {"chezmoi": {
             "os": "darwin" if self.platform == "darwin" else "linux",
             "arch": "arm64", "homeDir": str(self.home),
+            "osRelease": {"id": self.platform.removeprefix("linux-"), "idLike": ""},
         }}
         return self.run_command([
             CHEZMOI, "--config", self.cfg, "--source", ROOT,
@@ -264,6 +266,211 @@ command() {
             self.assertIn("fish", packages)
             self.assertIn("starship", packages)
             self.assertNotIn("zsh", packages)
+            if platform in ("linux-arch", "linux-cachyos"):
+                self.assertIn("pacman -S --needed", packages)
+
+    def test_arch_packages_are_native_and_profile_scoped(self):
+        log = self.base / "packages"
+        self.stub("id", "echo 0")
+        self.stub("brew", f'echo brew >> "{log}"; exit 99')
+        self.stub("sudo", f'echo sudo >> "{log}"; exit 99')
+        self.stub("pacman", f'''
+if [ "$1" = -Qq ]; then
+  [ "$2" = yq ] && [ "${{KEEP_YQ:-0}}" = 1 ]
+else
+  echo "pacman $*" >> "{log}"
+fi''')
+        self.stub("npm", f'echo "npm $*" >> "{log}"; exit 1')
+        self.stub("pipx", f'echo "pipx $*" >> "{log}"')
+        for work in (False, True):
+            with self.subTest(work=work):
+                self.configure(platform="linux-cachyos", minimal=False,
+                               email="test@microsoft.com" if work else "test@example.org")
+                root = self.base / "source"
+                hook = self.hook("run_onchange_00_install-arch-packages.sh.tmpl")
+                for name in ("packages-arch.txt", "packages-arch-work.txt"):
+                    shutil.copyfile(ROOT / "home" / name, root / "home" / name)
+                log.write_text("")
+                self.env["KEEP_YQ"] = str(int(work))
+                result = self.run_command(["bash", hook])
+                lines = log.read_text().splitlines()
+                self.assertTrue(lines[0].startswith("pacman -S --needed --noconfirm "))
+                self.assertEqual("azure-cli" in lines[0].split(), work)
+                self.assertEqual("go-yq" in lines[0].split(), not work)
+                self.assertEqual(lines[1:4], [
+                    f"npm install --global --prefix {self.home}/.local @github/copilot",
+                    f"npm install --global --prefix {self.home}/.local corepack",
+                    "pipx install west",
+                ])
+                self.assertIn("Could not install @github/copilot", result.stdout)
+                self.assertIn("Optional AUR packages", result.stdout)
+                self.assertNotIn('[".fzf"]', self.render(".chezmoiexternal.toml"))
+                self.assertNotIn(".fzf/install", self.render("run_once_02_fzf-installer.sh.tmpl"))
+                log.write_text("")
+                self.run_command(["bash", self.hook("run_onchange_01_install-packages.sh.tmpl")])
+                self.assertEqual(log.read_text(), "")
+
+    def test_arch_install_tools_does_not_use_brew(self):
+        self.stub("uname", 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac')
+        self.stub("id", "echo 0")
+        self.stub("brew", "exit 99")
+        log = self.base / "arch-tool-install"
+        self.stub("pacman", f'printf "%s\\n" "$*" > "{log}"')
+        env_file = self.base / "arch-bash-env"
+        env_file.write_text('''
+type() {
+  if [[ "$1" == chezmoi || "$1" == age ]]; then return 1; fi
+  builtin type "$@"
+}
+''')
+        self.env["BASH_ENV"] = str(env_file)
+        copy = self.base / "arch-install"
+        shutil.copytree(ROOT / "scripts/lib", copy / "scripts/lib")
+        shutil.copyfile(ROOT / "scripts/install_tools.sh", copy / "scripts/install_tools.sh")
+        release = self.base / "arch-release"
+        release.write_text('ID=cachyos\nID_LIKE="arch"\n')
+        utils = copy / "scripts/lib/utils.sh"
+        utils.write_text(utils.read_text().replace("/etc/os-release", str(release)))
+        self.run_command(["bash", copy / "scripts/install_tools.sh"])
+        self.assertEqual(log.read_text().strip(), "-S --needed --noconfirm age chezmoi")
+
+    def test_arch_manifest_edit_retriggers_onchange(self):
+        self.configure(platform="linux-arch", minimal=False)
+        source = self.base / "copy"
+        (source / "home").mkdir(parents=True)
+        shutil.copyfile(ROOT / ".chezmoiroot", source / ".chezmoiroot")
+        for name in (".chezmoitemplates", "packages-arch.txt", "packages-arch-work.txt",
+                     "run_onchange_00_install-arch-packages.sh.tmpl"):
+            original = ROOT / "home" / name
+            if original.is_dir():
+                shutil.copytree(original, source / "home" / name)
+            else:
+                shutil.copyfile(original, source / "home" / name)
+        # Preserve the real rendered hash and chezmoi state machinery, but no package tools.
+        (source / "scripts").mkdir()
+        log = self.base / "ran"
+        (source / "scripts/common.sh").write_text(
+            f'util::run_privileged() {{ echo ran >> "{log}"; }}\nlog::always() {{ :; }}\n')
+        for cmd in ("npm", "pipx", "pacman"):
+            self.stub(cmd, "exit " + ("1" if cmd == "pacman" else "0"))
+        def apply():
+            override = json.dumps({"chezmoi": {"os": "linux", "homeDir": str(self.home)}})
+            self.run_command([CHEZMOI, "--config", self.cfg, "--source", source,
+                              "--destination", self.home, "--cache", self.base / "cache",
+                              "--persistent-state", self.base / "state.db",
+                              "--override-data", override, "apply"],
+                             check=True)
+        apply()
+        apply()
+        self.assertEqual(log.read_text().splitlines(), ["ran"])
+        with (source / "home/packages-arch.txt").open("a") as manifest:
+            manifest.write("xz\n")
+        apply()
+        self.assertEqual(log.read_text().splitlines(), ["ran", "ran"])
+
+    def test_mas_is_opt_in_and_failure_does_not_fail_apply(self):
+        self.configure(platform="darwin", minimal=False)
+        log = self.base / "brew-calls"
+        self.stub("brew", f'''
+if [ "$1" = bundle ]; then
+  echo "$*" >> "{log}"
+  case "$*" in *Brewfile-mas) exit 10;; esac
+fi''')
+        script = self.hook("run_onchange_01_install-packages.sh.tmpl")
+        result = self.run_command(["bash", script])
+        self.assertNotIn("Brewfile-mas", log.read_text())
+        self.assertIn("sign in to the App Store", result.stdout)
+        self.env["DOTFILES_INSTALL_MAS"] = "1"
+        result = self.run_command(["bash", script])
+        self.assertIn("Brewfile-mas", log.read_text())
+        self.assertIn("did not all install", result.stdout)
+
+    def test_vault_environment_uses_literal_values_in_both_shells(self):
+        for shell in ("zsh", "fish"):
+            with self.subTest(shell=shell):
+                self.configure(shell=shell)
+                self.deploy()
+                marker = self.home / "executed"
+                envfile = self.home / ".config/dotfiles/vault.env"
+                if envfile.exists():
+                    envfile.unlink()
+                if shell == "zsh":
+                    args = ["zsh", "-fc", 'source "$HOME/.config/zsh/dotfiles-env.zshrc"; env']
+                else:
+                    args = ["fish", "-c", "env"]
+                self.assertNotIn("VAULT_ADDR=", self.run_command(args).stdout)
+                addr = f"https://vault.example.invalid/?literal=$(touch {marker})&a=b"
+                envfile.write_bytes(f"# ignored\r\nVAULT_ADDR={addr}\r\n"
+                                    f"UNRELATED_VAR=unexpected\r\nVAULT_CACERT=/fixture/My CA.pem".encode())
+                env = self.run_command(args).stdout.splitlines()
+                self.assertIn(f"VAULT_ADDR={addr}", env)
+                self.assertIn("VAULT_CACERT=/fixture/My CA.pem", env)
+                self.assertNotIn("UNRELATED_VAR=unexpected", env)
+                self.assertFalse(marker.exists())
+
+    def test_conda_hooks_find_anaconda_miniconda_or_neither(self):
+        self.stub("starship")
+        brew = self.home / "Test Brew"
+        self.env["HOMEBREW_PREFIX"] = str(brew)
+        for shell in ("zsh", "fish"):
+            self.configure(shell=shell, platform="darwin")
+            self.deploy()
+            if shell == "zsh":
+                for name in (".oh-my-zsh/oh-my-zsh.sh",
+                             ".config/zsh/plugins/zsh-autoenv/autoenv.zsh"):
+                    path = self.home / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("")
+            for layout in (None, "anaconda3", "Caskroom/miniconda/base"):
+                with self.subTest(shell=shell, layout=layout):
+                    executable = None
+                    if layout:
+                        executable = brew / layout / "bin/conda"
+                        executable.parent.mkdir(parents=True, exist_ok=True)
+                        executable.write_text("""#!/bin/sh
+case "$1:$2" in
+  shell.zsh:hook) echo 'export DOTFILES_CONDA_READY=zsh' ;;
+  shell.fish:hook) echo 'set -gx DOTFILES_CONDA_READY fish' ;;
+  *) exit 1 ;;
+esac
+""")
+                        executable.chmod(0o755)
+                    result = self.run_command([shell, "-ic", "echo \"$DOTFILES_CONDA_READY\""])
+                    if executable:
+                        executable.unlink()
+                    self.assertEqual(result.stdout.strip(), shell if layout else "")
+                    self.assertEqual(result.stderr, "")
+
+    def test_git_backup_requires_local_host(self):
+        self.deploy()
+        self.env.pop("DOTFILES_GIT_BACKUP_HOST", None)
+        result = self.run_command([self.home / "scripts/dotfiles-helper", "git", "git-backup"],
+                                  check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("DOTFILES_GIT_BACKUP_HOST", result.stderr)
+
+    def test_git_gen_commit_drafts_without_committing_or_downloading(self):
+        self.deploy()
+        self.stub("git", '''
+case "$1" in
+  diff) echo "+staged diff fixture" ;;
+  rev-parse) exit 1 ;;
+  *) exit 99 ;;
+esac''')
+        ollama = self.stub("ollama", '''
+[ "$OLLAMA_HOST" = 127.0.0.1:11434 ] || exit 98
+case "$1:$2" in
+  list:) printf '%s\\n' tavernari/git-commit-message:sp_change_pro tavernari/git-commit-message:sp_commit_pro ;;
+  run:tavernari/git-commit-message:sp_change_pro) grep -q "staged diff fixture" && echo "fixture overview" ;;
+  run:tavernari/git-commit-message:sp_commit_pro) grep -q "fixture overview" && echo "Draft fixture subject" ;;
+  *) exit 99 ;;
+esac''')
+        cmd = [self.home / "scripts/git-gen-commit", "--only-message"]
+        self.assertEqual(self.run_command(cmd).stdout.strip(), "Draft fixture subject")
+        ollama.write_text("#!/bin/sh\n[ \"$1\" = list ] || exit 99\n")
+        result = self.run_command(cmd, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Local model not installed", result.stderr)
 
     def test_sudo_cached_and_terminal_authentication(self):
         self.fake_sudo()
@@ -319,6 +526,7 @@ util::ensure_sudo
             self.assertEqual(result.stdout.strip(), expected)
 
     def test_homebrew_discovery_and_shellenv_failures(self):
+        self.stub("uname", "if [ \"$1\" = -s ]; then echo Darwin; else /usr/bin/uname \"$@\"; fi")
         self.stub("brew", '''
 if [ "$1" = shellenv ]; then
   [ "${FAIL_SHELLENV:-0}" != 1 ] || exit 8
@@ -332,6 +540,7 @@ fi''')
         self.assertIn("Could not load the Homebrew environment", result.stderr)
 
     def test_homebrew_install_failures_and_fresh_environment(self):
+        self.stub("uname", "if [ \"$1\" = -s ]; then echo Darwin; else /usr/bin/uname \"$@\"; fi")
         prefix = self.home / "brew"
         self.env["TEST_BREW_PREFIX"] = str(prefix)
         self.env["PATH"] = str(prefix / "bin") + ":" + self.env["PATH"]
@@ -444,6 +653,9 @@ if [ "$1" = bundle ]; then printf '%s\\n' "$*" >> "$BUNDLE_LOG"; fi
                             self.assertEqual(bundles, [])
                             self.assertIn("Skipping optional Homebrew bundles", result.stdout)
                             continue
+                        if platform in ("linux-arch", "linux-cachyos"):
+                            self.assertEqual(bundles, [])
+                            continue
                         expected = []
                         if platform == "darwin":
                             expected += ["Brewfile", "Brewfile-common", "Brewfile-Darwin-arm64"]
@@ -458,7 +670,7 @@ if [ "$1" = bundle ]; then printf '%s\\n' "$*" >> "$BUNDLE_LOG"; fi
                         self.assertEqual(bundles, expected)
 
     def test_bundle_failure_stops_subsequent_bundles(self):
-        self.configure(platform="linux-cachyos", email="test@microsoft.com", minimal=False)
+        self.configure(platform="linux-ubuntu", email="test@microsoft.com", minimal=False)
         log = self.base / "failed-bundles"
         self.stub("brew", f'''
 if [ "$1" = bundle ]; then
@@ -468,7 +680,8 @@ fi''')
         script = self.hook("run_onchange_01_install-packages.sh.tmpl")
         result = self.run_command(["bash", script], check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Brewfile-common", log.read_text())
+        self.assertIn("Brewfile-Ubuntu", log.read_text())
+        self.assertNotIn("Brewfile-common", log.read_text())
         self.assertNotIn("Brewfile-Msft", log.read_text())
 
     def test_missing_shell_on_cachyos_uses_pacman(self):
@@ -494,20 +707,21 @@ command() {
 
     def test_bundle_selection_changes_rendered_onchange_script(self):
         name = "run_onchange_01_install-packages.sh.tmpl"
-        self.configure(platform="linux-cachyos", minimal=False)
+        self.configure(platform="linux-ubuntu", minimal=False)
         full = self.render(name)
         self.assertEqual(full, self.render(name))
-        self.configure(platform="linux-cachyos", minimal=True)
+        self.configure(platform="linux-ubuntu", minimal=True)
         self.assertNotEqual(full, self.render(name))
-        self.configure(platform="linux-cachyos", minimal=False, email="test@microsoft.com")
+        self.configure(platform="linux-ubuntu", minimal=False, email="test@microsoft.com")
         self.assertNotEqual(full, self.render(name))
 
     def test_bundle_manifest_changes_trigger_onchange_without_repeating(self):
-        self.configure(platform="linux-cachyos", minimal=False)
+        self.configure(platform="linux-ubuntu", minimal=False)
         source = self.base / "onchange-source"
         home = source / "home"
         home.mkdir(parents=True)
         (source / ".chezmoiroot").write_text("home\n")
+        shutil.copytree(ROOT / "home/.chezmoitemplates", home / ".chezmoitemplates")
         for manifest in (ROOT / "home").glob("Brewfile*"):
             shutil.copyfile(manifest, home / manifest.name)
         hook = "run_onchange_01_install-packages.sh.tmpl"
@@ -522,7 +736,7 @@ if [ "$1" = bundle ]; then printf '%s\\n' "$*" >> "{log}"; fi
         first = log.read_text()
         self.chez("--source", source, "apply", "--include", "scripts", "--force")
         self.assertEqual(log.read_text(), first)
-        with (home / "Brewfile-Ubuntu").open("a") as manifest:
+        with (home / "Brewfile-Darwin-arm64").open("a") as manifest:
             manifest.write("\n# Unselected profile changed\n")
         self.chez("--source", source, "apply", "--include", "scripts", "--force")
         self.assertEqual(log.read_text(), first)
@@ -579,7 +793,8 @@ load ARGV[0]
             result = self.run_command([
                 ruby, "-e", program, ROOT / "home/Brewfile-Msft",
             ])
-            self.assertIn("brew:azure-cli", result.stdout)
+            self.assertNotIn("brew:azure-cli", result.stdout)
+            self.assertEqual("cask:azure-cli" in result.stdout, macos == "1")
             self.assertEqual("cask:microsoft-edge" in result.stdout, macos == "1")
 
     def test_homebrew_environment_path_order_stays_stable(self):
@@ -606,7 +821,7 @@ fi''')
         for platform in ("darwin", "linux-ubuntu"):
             self.configure(platform=platform)
             script = self.base / "instructions.sh"
-            script.write_text(self.render("run_90_shell-instructions.sh.tmpl"))
+            script.write_text(self.render("run_onchange_90_shell-instructions.sh.tmpl"))
             result = self.run_command(["bash", script])
             self.assertIn(f"chsh -s {self.bin}/fish", result.stdout)
             self.assertIn("login shell has not been changed", result.stdout)
@@ -654,7 +869,7 @@ fi''')
         ])
         for name in ("run_onchange_before_00_shell-packages.sh.tmpl",
                      "run_onchange_01_install-packages.sh.tmpl",
-                     "run_90_shell-instructions.sh.tmpl",
+                     "run_onchange_90_shell-instructions.sh.tmpl",
                      "run_once_02_fzf-installer.sh.tmpl"):
             script = self.base / "lint.sh"
             script.write_text(self.render(name))

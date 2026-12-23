@@ -7,6 +7,9 @@ Brewfile-common
 Brewfile-Darwin-arm64
 Brewfile-Msft
 Brewfile-Ubuntu
+Brewfile-mas
+packages-arch.txt
+packages-arch-work.txt
 
 {{- if eq (includeTemplate "shell" .) "fish" }}
 .zshrc
@@ -42,6 +45,8 @@ scripts/git-credential-azdo-lab
 .config/zsh/azure_devops.zshrc
 .config/shell/azure_devops.bash
 .config/shell/rack_manager.bash
+.config/shell/pymctp.bash
+.config/zsh/pymctp.zshrc
 .config/fish/conf.d/40-microsoft.fish
 {{- end }}
 
@@ -83,10 +88,6 @@ scripts/vpn-onetouch
 
 {{- if not (and (eq .chezmoi.os "darwin") (hasSuffix "@amazon.com" $email)) }}
 .config/fish/conf.d/41-midway.fish
-{{- end }}
-
-{{- if ne .osid "linux-ubuntu" }}
-.config/systemd/user/charm.service
 {{- end }}
 
 {{- if ne .chezmoi.os "windows" }}

@@ -13,6 +13,18 @@ case "${group}:${command_name}" in
   rm:ssh-rm|rm:ssh-bmc|rm:ssh-bmc-su|rm:scp-bmc|rm:scp-bmc-su|rm:sftp-rm|rm:rmPortForward|rm:ip2dec|rm:clean_control_chars|rm:filter_output|rm:format_line|rm:change-rm-password|rm:change-bmc-password|rm:change-bmc-password-su|rm:ssh-port-tunnelling)
     library=rack_manager ;;
   ado:ado-push|ado:ado-pull|ado:ado-fetch) library=azure_devops ;;
+  git:git-backup) library=git_backup ;;
+  mctp:pymctp-analyze) library=pymctp ;;
+  env:vault)
+    # shellcheck source=/dev/null
+    source "$HOME/.config/shell/env-data.bash"
+    dotfiles_env_data "$HOME/.config/dotfiles/vault.env" VAULT_ADDR VAULT_CACERT
+    exit $? ;;
+  env:conda-path)
+    # shellcheck source=/dev/null
+    source "$HOME/.config/shell/conda-path.bash"
+    dotfiles_conda_path
+    exit $? ;;
   *) printf 'Unknown dotfiles helper: %s %s\n' "$group" "$command_name" >&2; exit 2 ;;
 esac
 export FORGIT_NO_ALIASES=1

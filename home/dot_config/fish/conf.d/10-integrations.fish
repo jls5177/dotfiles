@@ -11,16 +11,14 @@ end
 if command -q pyenv
     pyenv init - fish | source
 end
-if command -q conda
-    conda shell.fish hook | source
-else
-    for prefix in /opt/homebrew /usr/local
-        set -l hook "$prefix/Caskroom/miniconda/base/etc/fish/conf.d/conda.fish"
-        if test -f "$hook"
-            source "$hook"
-            break
-        end
+if command -q dotfiles-helper
+    set -l conda_executable (dotfiles-helper env conda-path)
+    if test -n "$conda_executable"
+        "$conda_executable" shell.fish hook | source
     end
+end
+if command -q mise
+    mise activate fish | source
 end
 if command -q fzf
     set -l fzf_version (fzf --version | string split ' ')[1]

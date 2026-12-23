@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    printf '%s\n' 'Usage: git-gen-commit [--only-message] [--context LINES] [--prev-commits COUNT]' \
+        'Draft a commit message from staged changes using local Ollama models.' \
+        'Requires Ollama running locally with the tavernari/git-commit-message models installed.'
+}
+
+message_only=false
+context=5
+commit_count=20
+while (($#)); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --only-message) message_only=true; shift ;;
+        --context|--prev-commits)
+            if [[ ! "${2:-}" =~ ^[0-9]+$ ]]; then usage >&2; exit 2; fi
+            if [[ "$1" == --context ]]; then context="$2"; else commit_count="$2"; fi
+            shift 2 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+variant="${GIT_GEN_COMMIT_MODEL:-pro}"
+case "$variant" in
+    default) suffix="" ;;
+    mini|pro) suffix="_$variant" ;;
+    *) printf '%s\n' 'GIT_GEN_COMMIT_MODEL must be default, mini, or pro.' >&2; exit 2 ;;
+esac
+if ! command -v ollama >/dev/null 2>&1; then
+    printf '%s\n' 'git-gen-commit requires a local Ollama installation; it is not installed by this command.' >&2
+    exit 1
+fi
+
+patch="$(git diff --cached --no-ext-diff --no-textconv --unified="$context")"
+if [[ -z "$patch" ]]; then
+    printf '%s\n' 'No staged changes. Use git add first.' >&2
+    exit 1
+fi
+history=""
+if git rev-parse --verify -q HEAD >/dev/null; then
+    history="$(git log -n "$commit_count" --format=%s)"
+fi
+
+export OLLAMA_HOST=127.0.0.1:11434
+models="$(ollama list)"
+change_model="tavernari/git-commit-message:sp_change${suffix}"
+commit_model="tavernari/git-commit-message:sp_commit${suffix}"
+for model in "$change_model" "$commit_model"; do
+    if ! awk -v model="$model" '$1 == model { found = 1 } END { exit !found }' <<< "$models"; then
+        printf 'Local model not installed; download it separately with: ollama pull %s\n' "$model" >&2
+        exit 1
+    fi
+done
+
+while :; do
+    overview="$(
+        { printf 'Summarize the changes in this staged Git diff:\n\n%s\n' "$patch"; } |
+            ollama run "$change_model"
+    )"
+    message="$(
+        { printf 'Write only a Git commit message for this summary:\n%s\n\nRecent subjects:\n%s\n' \
+            "$overview" "$history"; } | ollama run "$commit_model"
+    )"
+    [[ -n "$message" ]] || { printf '%s\n' 'No commit message generated.' >&2; exit 1; }
+    printf '%s\n' "$message"
+    if [[ "$message_only" == true ]]; then
+        exit 0
+    fi
+    if [[ ! -t 0 ]]; then
+        printf '%s\n' 'Not committing without an interactive confirmation.' >&2
+        exit 0
+    fi
+    read -r -p 'Commit, edit, regenerate, or discard? [c/e/r/D] ' choice || exit 0
+    case "$choice" in
+        c) printf '%s\n' "$message" | git commit -F -; exit ;;
+        e) printf '%s\n' "$message" | git commit --edit -F -; exit ;;
+        r) ;;
+        *) exit 0 ;;
+    esac
+done

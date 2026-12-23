@@ -1,0 +1,55 @@
+{{- if and (eq (includeTemplate "is-arch" .) "true") (not .config_state.minimal) -}}
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOME_ROOT="{{ .chezmoi.sourceDir }}"
+# shellcheck source=/dev/null
+source "${HOME_ROOT}/../scripts/common.sh"
+
+[[ "${DRYRUN:-false}" != true ]] || exit 0
+manifests=("${HOME_ROOT}/packages-arch.txt")
+# packages-arch.txt: {{ include "packages-arch.txt" | sha256sum }}
+{{ if get . "work" -}}
+manifests+=("${HOME_ROOT}/packages-arch-work.txt")
+# packages-arch-work.txt: {{ include "packages-arch-work.txt" | sha256sum }}
+{{ end -}}
+
+packages=()
+for manifest in "${manifests[@]}"; do
+  while IFS= read -r package || [[ -n "${package}" ]]; do
+    case "${package}" in
+      ""|\#*) continue ;;
+      go-yq)
+        if pacman -Qq yq >/dev/null 2>&1; then
+          log::always "Keeping installed yq; go-yq conflicts. Switch to go-yq manually if desired."
+          continue
+        fi ;;
+      fish)
+        # Preserve a usable distro-provided fish when it is not the official package.
+        if command -v fish >/dev/null 2>&1 && ! pacman -Qq fish >/dev/null 2>&1; then
+          continue
+        fi ;;
+      rustup)
+        if command -v rustc >/dev/null 2>&1 && ! pacman -Qq rustup >/dev/null 2>&1; then
+          log::always "Keeping existing Rust toolchain; skipping the native rustup package."
+          continue
+        fi ;;
+    esac
+    packages+=("${package}")
+  done < "${manifest}"
+done
+
+if ((${#packages[@]})); then
+  util::run_privileged pacman -S --needed --noconfirm "${packages[@]}" ||
+    log::error_exit "Native package installation failed. If the database is stale, run 'sudo pacman -Syu' and retry."
+fi
+
+umask 022
+export PATH="${HOME}/.local/bin:${PATH}"
+for package in '@github/copilot' corepack; do
+  npm install --global --prefix "${HOME}/.local" "${package}" ||
+    log::always "Could not install ${package}; retry with npm install --global --prefix ~/.local ${package}."
+done
+pipx install west || log::always "Could not install west; retry with pipx install west."
+log::always "Optional AUR packages (not installed): byobu dasel lstr"
+{{- end }}

@@ -1,0 +1,8 @@
+azcopy
+azure-cli
+dfu-util
+dotnet-sdk
+esptool
+ipmitool
+openfortivpn
+qemu-desktop

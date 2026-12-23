@@ -18,6 +18,16 @@ Both shells share `~/.config/starship.toml`; only Zsh downloads Oh My Zsh.
 Follow the post-apply instructions to change your login shell manually.
 Fish uses direnv/fnm rather than Zsh autoenv/NVM; see the README migration table.
 
+## Packages
+
+- **Arch/CachyOS:** use `DOTFILES_SHELL=fish` for bootstrap. The common and work
+  `home/packages-arch*.txt` manifests install with pacman, not Homebrew.
+  If bootstrap stops for stale databases, run `sudo pacman -Syu`, then retry.
+- **macOS:** sign in to the App Store and run `make mas` for the optional apps.
+- **All platforms:** set `DOTFILES_MINIMAL=1` at initialization to skip optional
+  bundles. Run `make check-packages` to check public package metadata without
+  installing anything.
+
 ## Managing secrets with age
 
 Secrets are encrypted in-repo with age, unlocked by a passphrase-protected

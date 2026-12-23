@@ -56,6 +56,9 @@
   {{- $osid = printf "%s-%s" .chezmoi.os .chezmoi.osRelease.id -}}
 {{- end -}}
 sourceDir: {{ .chezmoi.sourceDir | quote }}
+{{- if eq (includeTemplate "is-arch" .) "true" }}
+umask: 18 # 0022; keep shell completion directories non-writable by other users.
+{{- end }}
 encryption: age
 useBuiltinAge: false
 diff:

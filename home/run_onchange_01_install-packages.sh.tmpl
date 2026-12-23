@@ -16,7 +16,6 @@ log::always "Running: ${BASH_SOURCE[0]}"
 
 run_bundle() {
   local brewfile="${1}"
-  shift
   log::always "Installing Homebrew bundle: $(basename "${brewfile}")"
   if [[ "${DRYRUN}" == "true" ]]; then
     log::always "DRYRUN" "$(ansi --green "brew bundle --file \"${brewfile}\"")"
@@ -29,6 +28,8 @@ run_bundle() {
 
 {{ if .config_state.minimal }}
 log::always "Skipping optional Homebrew bundles due to minimal config"
+{{ else if eq (includeTemplate "is-arch" .) "true" }}
+# Arch uses run_onchange_00_install-arch-packages.sh instead.
 {{ else if eq .chezmoi.os "darwin" }}
 log::always "Installing MacOSX Homebrew packages"
 
@@ -66,6 +67,16 @@ log::always "Installing Msft Homebrew packages"
 # Msft Brewfile hash: {{ include "Brewfile-Msft" | sha256sum }}
 run_bundle "${HOME_ROOT}/Brewfile-Msft"
 {{ end }}
+
+# Brewfile-mas hash: {{ include "Brewfile-mas" | sha256sum }}
+# There is no reliable CLI App Store sign-in check on modern macOS.
+if [[ "${DRYRUN}" != true ]]; then
+  if [[ "${DOTFILES_INSTALL_MAS:-0}" != 1 ]]; then
+    log::always "Skipping Mac App Store apps; sign in to the App Store and run make mas."
+  elif ! run_bundle "${HOME_ROOT}/Brewfile-mas"; then
+    log::always "Mac App Store apps did not all install; sign in to the App Store and run make mas to retry."
+  fi
+fi
 
 {{- else if eq .chezmoi.os "linux" }}
 log::always "Installing Linux Homebrew packages ({{ .osid }})"

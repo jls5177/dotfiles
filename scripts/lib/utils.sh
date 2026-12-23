@@ -85,6 +85,9 @@ util::linux_distro() {
 # Safe to call when brew is absent; failures from an existing brew are reported.
 util::setup_brew() {
   local candidate="" shellenv
+  if [[ "$(util::host_os)" == linux && "$(util::linux_distro)" == arch ]]; then
+    return 0
+  fi
   if util::is_available brew; then
     candidate=brew
   else

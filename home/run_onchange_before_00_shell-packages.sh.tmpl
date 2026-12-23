@@ -8,15 +8,23 @@ source "${HOME_ROOT}/../scripts/common.sh"
 shell_name="{{ includeTemplate "shell" . }}"
 {{ if eq .chezmoi.os "darwin" }}
 brew install "${shell_name}" starship
+{{ else if eq (includeTemplate "is-arch" .) "true" }}
+missing=()
+for package in "${shell_name}" starship fzf; do
+  command -v "${package}" >/dev/null 2>&1 || missing+=("${package}")
+done
+if ((${#missing[@]})); then
+  util::run_privileged pacman -S --needed --noconfirm "${missing[@]}" || {
+    printf "Native shell packages failed to install. If the database is stale, run 'sudo pacman -Syu' and retry.\n" >&2
+    exit 1
+  }
+fi
 {{ else if eq .chezmoi.os "linux" }}
 if ! command -v "${shell_name}" >/dev/null 2>&1; then
   case "$(util::linux_distro)" in
     ubuntu)
       util::run_privileged apt-get update
       util::run_privileged apt-get install -y "${shell_name}"
-      ;;
-    arch)
-      util::run_privileged pacman -S --needed --noconfirm "${shell_name}"
       ;;
     *)
       printf 'Install %s with your platform package manager, then rerun make apply.\n' "${shell_name}" >&2

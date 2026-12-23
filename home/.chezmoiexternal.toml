@@ -45,7 +45,7 @@
     stripComponents = 0
 {{ end }}
 
-{{ if eq .chezmoi.os "linux" }}
+{{ if and (eq .chezmoi.os "linux") (ne (includeTemplate "is-arch" .) "true") }}
 [".fzf"]
     type = "archive"
     url = "https://github.com/junegunn/fzf/archive/master.tar.gz"

@@ -39,14 +39,16 @@ help:
 	@echo "  ssh-migrate  Preview SSH migration (SSH_MIGRATE_ARGS=--apply to write)"
 	@echo "  ssh-keys     Generate missing per-machine SSH keys"
 	@echo "  work-auth    Test and enable Azure DevOps credentials"
-	@echo "  install-tools  Install required tools (homebrew, chezmoi, age)"
+	@echo "  install-tools  Install required tools for the current platform"
+	@echo "  mas          Install macOS App Store apps after signing in"
 	@echo "  test         Validate isolated shell deployment and helper behavior"
+	@echo "  check-packages  Check package manifests using public registries"
 	@echo "  help         Show this help"
 	@echo ""
 	@echo "Variables:"
 	@echo "  ASK=1        Prompt for all config values during (re)init"
 	@echo "  DOTFILES_SHELL=zsh|fish  Select shell during (re)init (default: zsh)"
-	@echo "  DOTFILES_MINIMAL=1  Skip optional Homebrew bundles during initialization"
+	@echo "  DOTFILES_MINIMAL=1  Skip optional packages during initialization"
 	@echo "  DOTFILES_WORK=1|0  Enable or disable the work profile during (re)init"
 	@echo "  DRYRUN=true  Preview wrapper operations without changing files"
 	@echo "  VERBOSE=1|2  Enable installer logs (chezmoi debug/verbose is disabled)"
@@ -63,7 +65,7 @@ export DRYRUN?=false
 .PHONY: install-tools
 install-tools:
 	@$(LOG_STATUS) "Installing required tools.."
-	@mkdir -p "$(dir $(LOGFILE))"
+	@umask 022; mkdir -p "$(dir $(LOGFILE))"
 	@bash -o pipefail -c 'bash ./scripts/install_tools.sh 2>&1 | tee -a "$$1"' -- "$(LOGFILE)"
 
 .PHONY: start-deps
@@ -80,7 +82,16 @@ test:
 	@python3 tests/test_secrets.py
 	@python3 tests/test_profiles.py
 	@python3 tests/test_shells.py
+	@python3 tests/test_packages.py
 	@python3 tests/test_mac_workspace.py
+
+.PHONY: check-packages mas
+check-packages:
+	@python3 tests/check_packages.py
+
+mas:
+	@test "$$(uname -s)" = Darwin || { echo 'Mac App Store apps require macOS.' >&2; exit 1; }
+	@brew bundle install --jobs 1 --file home/Brewfile-mas
 
 .PHONY: init
 init: | ensure-deps

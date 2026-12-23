@@ -3,7 +3,10 @@ excuse() {
   if [ "$(uname -s)" = "Darwin" ]; then
     alias shuf=gshuf
   fi
-  $HOME/.config/programmingexcuses/programmingexcuses | cowsay
+  local generator="$HOME/.config/programmingexcuses/programmingexcuses"
+  if [[ -x "$generator" ]] && command -v cowsay >/dev/null 2>&1; then
+    "$generator" | cowsay
+  fi
 }
 
 excuse

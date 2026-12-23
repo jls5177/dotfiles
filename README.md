@@ -22,7 +22,7 @@ running Chezmoi.
 
 ### Quick start (fresh machine)
 
-On a vanilla **macOS**, **Ubuntu**, or **Arch** system none of `git`, `make`,
+On a vanilla **macOS**, **Ubuntu**, or **Arch/CachyOS** system none of `git`, `make`,
 `age`, or `chezmoi` exist yet. The `bootstrap.sh` script installs those prereqs
 with the native package manager, clones this repo, and runs `make` — one command,
 no manual setup:
@@ -36,7 +36,7 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/jls5177/dotfiles/chezmoi/b
 > bootstrap does not ask for an age passphrase.
 
 Bootstrap honours a few environment variables: `ASK=1` (prompt for profile settings),
-`DOTFILES_MINIMAL=1` (skip the Homebrew bundle), `DOTFILES_DIR` (checkout path),
+`DOTFILES_MINIMAL=1` (skip optional package bundles), `DOTFILES_DIR` (checkout path),
 and `DOTFILES_REF` (branch/tag). Example: `ASK=1 sh -c "$(curl -fsSL …bootstrap.sh)"`.
 
 Set `DOTFILES_SHELL=fish` on that command to select Fish. The default is Zsh.
@@ -95,24 +95,32 @@ autosuggestions, highlighting, completion, and history, without a plugin manager
 Starship unifies the prompt, **not** the rest of the shell configuration.
 The prompt works with an ordinary font; a Nerd Font improves optional tool icons.
 
-The selected shell and Starship are required dependencies even in minimal mode.
-Shells are installed with Homebrew on macOS and apt/pacman on Ubuntu/Arch;
-Linux distro families are detected from `ID`/`ID_LIKE`, so Arch derivatives such
-as CachyOS use pacman too. Starship uses the existing Homebrew infrastructure.
-Minimal mode skips optional Homebrew bundles on **both macOS and Linux**; the
-existing native Ubuntu package list is not changed by this option.
+The selected shell and Starship are installed even in minimal mode. On
+CachyOS and other Arch derivatives, `pacman` also supplies fzf and all optional
+system packages; Homebrew is not used. The lists are [`packages-arch.txt`](home/packages-arch.txt)
+and [`packages-arch-work.txt`](home/packages-arch-work.txt) (work profile only).
+Changing an active manifest reruns the package hook. If the database is missing
+or stale, bootstrap asks before a full upgrade. For unattended setup, run
+`sudo pacman -Syu` yourself, then retry. The installer never refreshes without
+upgrading and does not replace a conflicting installed `yq` with `go-yq`.
 
-Nonminimal macOS and Linux installs run `Brewfile-common`. macOS also uses its
-desktop/architecture bundles; only Ubuntu uses `Brewfile-Ubuntu`. Amazon
-settings still use the personal email's domain. The work CLI profile is usable
-on Linux, its Edge cask is macOS-only, and the Amazon package bundle remains
-macOS-only.
+On Arch, `west` uses pipx, Copilot CLI and Corepack use npm under `~/.local`,
+and `rustup` comes from pacman unless another Rust toolchain is already available.
+Run `rustup default stable` if no Rust toolchain is configured.
+`byobu`, `dasel`, and `lstr` are optional AUR packages and are not installed.
+
+Nonminimal macOS and Ubuntu installs use `Brewfile-common` and their
+platform bundles. The work bundle adds CLI tools; the Azure CLI and Edge
+casks are macOS-only. After signing in to the Mac App Store, run `make mas`
+separately so an App Store failure cannot block setup. The private Amazon
+bundle remains macOS-only and uses the personal email's domain. Minimal mode
+skips optional bundles but does not alter the Ubuntu apt list.
 
 ### Prerequisite installation and administrator access
 
-`make install-tools` discovers Homebrew on PATH or in its standard macOS/Linux
-locations, loads its environment, and installs missing prerequisites. Repeated
-runs reuse installed tools rather than reinstalling Homebrew.
+`make install-tools` installs missing prerequisites with pacman on Arch.
+Elsewhere it discovers Homebrew on PATH or in its standard locations and loads
+its environment. Repeated runs reuse installed tools.
 
 Creating the default Homebrew prefix or installing native system packages may
 require administrator access. The scripts use cached/passwordless sudo when
@@ -148,7 +156,7 @@ options, use `ASK=1 make reinit` followed by `make apply`.
 | PATH, editor, locale, Go/Rust, Agency/CDE/depot_tools | Native Fish environment setup; PATH additions are deduplicated and not written as universal variables |
 | Autosuggestions, highlighting, completion and history | Built into Fish; `prevd`/`nextd` replace directory-history navigation |
 | Prompt | Shared Starship configuration, native initialization in each shell |
-| direnv, fnm, pyenv, conda, fzf, pipx and VS Code hooks | Native Fish hooks when the tools are installed; fzf 0.48+ uses `fzf --fish`, with older key-binding-file fallback |
+| direnv, fnm, pyenv, conda, mise, fzf, pipx and VS Code hooks | Native Fish hooks when the tools are installed; fzf 0.48+ uses `fzf --fish`, with older key-binding-file fallback |
 | Zsh autoenv | Fish uses direnv instead; migrate `.autoenv.zsh` to Bash-compatible `.envrc`, review it, then run `direnv allow`. Enter/leave logic is not mechanically interchangeable |
 | NVM | Fish uses fnm instead. Install the required Node versions with fnm and preserve project `.nvmrc`/`.node-version` files; `nvm.sh` is not sourced |
 | Git aliases, forgit, Kitty shortcuts, extract, wd | Fish aliases/functions; forgit aliases such as `ga`/`gd` retain precedence over plain Git aliases |
@@ -166,6 +174,15 @@ The legacy `ado-generate-pat` and `ado-push-pat` commands have been removed.
 `ado-push`, `ado-pull`, and `ado-fetch` remain and use Git's configured credential
 helper; see `make work-auth` below.
 Credentials must remain outside the repository.
+
+Both shells load only `VAULT_ADDR` and `VAULT_CACERT` from
+`~/.config/dotfiles/vault.env`, if present. See `vault.env.example` for the
+literal `KEY=value` format; the file is not executed. `git-backup` needs
+`DOTFILES_GIT_BACKUP_HOST` in the environment or `~/.config/dotfiles/local.env`.
+Set that to an SSH hostname, not a URL. The work-only `pymctp-analyze` uses
+`pymctp` on PATH or the executable at `DOTFILES_PYMCTP_BIN`.
+`git-gen-commit` drafts commit messages with locally installed Ollama models;
+it does not install Ollama, download models, or commit without confirmation.
 
 Some company helpers require tools not included here. In particular, CDD's
 `dev-tool` is missing from this repository: set `DEV_TOOL_BIN` to an installed
@@ -200,6 +217,8 @@ and CachyOS targets, and covers fake sudo/installer failures and terminal handli
 ShellCheck and manifest-only Ruby checks run when their interpreters are available
 (override with `SHELLCHECK=...` and `RUBY=...`). Actual interactive validation on
 each OS remains necessary before claiming live platform/service compatibility.
+Run `make check-packages` separately to check public manifest entries against
+the vendor registries. It needs network access and skips the private Amazon bundle.
 
 ### Rerunning Initialization
 

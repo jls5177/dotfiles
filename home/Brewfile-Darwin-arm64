@@ -1,8 +1,10 @@
 tap "FelixKratz/formulae"
-brew "borders"
+tap "nikitabobko/tap"
+brew "FelixKratz/formulae/borders", trusted: true
 
 cask "zulu"
 cask "bettertouchtool"
+cask "raycast"
 cask "serial"
 cask "roon"
-cask "nikitabobko/tap/aerospace"
+cask "nikitabobko/tap/aerospace", trusted: true

@@ -1,9 +1,9 @@
-# Install Azure-CLI
-brew "azure-cli"
-
-# Install Bicep (only works on Mac, now included in Azure-CLI)
-#tap "azure/bicep"
-#brew "bicep"
-
-# Install Microsoft Edge
+brew "azcopy"
+brew "dfu-util"
+brew "dotnet"
+brew "esptool"
+brew "ipmitool"
+brew "openfortivpn"
+brew "qemu"
+cask "azure-cli" if OS.mac?
 cask "microsoft-edge" if OS.mac?

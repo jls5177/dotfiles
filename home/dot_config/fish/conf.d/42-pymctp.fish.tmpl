@@ -1,0 +1,7 @@
+{{- if get . "work" -}}
+if status is-interactive
+    function pymctp-analyze
+        dotfiles-helper mctp pymctp-analyze $argv
+    end
+end
+{{- end }}

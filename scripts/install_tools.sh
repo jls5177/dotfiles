@@ -19,6 +19,14 @@ case "${host_os}" in
     *) log::error_exit "Tool installation is not supported on ${host_os}" ;;
 esac
 
+if [[ "${host_os}" == linux && "$(util::linux_distro)" == arch ]]; then
+    if ! util::is_available chezmoi || ! util::is_available age; then
+        util::run_privileged pacman -S --needed --noconfirm age chezmoi ||
+            log::error_exit "Native installation failed. If the database is stale, run 'sudo pacman -Syu' and retry."
+    fi
+    exit 0
+fi
+
 util::setup_brew
 if util::is_available brew; then
     ansi --yellow "Homebrew is installed. Skipping"
@@ -53,10 +61,6 @@ elif [[ "${host_os}" == linux ]]; then
                 ansi --green "Installing build-essential (compiler for Homebrew source builds)"
                 util::run_privileged apt-get update -y
                 util::run_privileged apt-get install -y build-essential procps file
-                ;;
-            arch)
-                ansi --green "Installing base-devel (compiler for Homebrew source builds)"
-                util::run_privileged pacman -S --needed --noconfirm base-devel
                 ;;
             *)
                 ansi --yellow "Unknown Linux distro; install a C compiler (gcc) if Homebrew source builds fail"

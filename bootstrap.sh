@@ -19,6 +19,7 @@
 #   DOTFILES_SHELL  zsh (default) or fish; saved during chezmoi init
 
 set -eu
+umask 022
 
 REPO_URL="${DOTFILES_REPO:-https://github.com/jls5177/dotfiles.git}"
 DEST="${DOTFILES_DIR:-$HOME/jls5177-dotfiles}"
@@ -146,7 +147,22 @@ prereqs_ubuntu() {
 
 prereqs_arch() {
   info "Installing git, make, age, chezmoi via pacman"
-  run_privileged pacman -Sy --needed --noconfirm git make age chezmoi
+  if run_privileged pacman -S --needed --noconfirm git make age chezmoi; then
+    return
+  fi
+  warn "Native installation failed. If the pacman databases are missing or stale, a full upgrade is required before retrying."
+  if [ -t 0 ] && [ -z "${NONINTERACTIVE:-}" ] && [ -z "${CI:-}" ]; then
+    printf 'Run pacman -Syu (refresh and fully upgrade the system) now? [y/N] ' >&2
+    read -r answer || answer=""
+    case "$answer" in
+      y|Y|yes|YES)
+        run_privileged pacman -Syu
+        run_privileged pacman -S --needed --noconfirm git make age chezmoi
+        return
+        ;;
+    esac
+  fi
+  die "Resolve any pacman errors above. To refresh and fully upgrade, run 'sudo pacman -Syu', then rerun bootstrap."
 }
 
 main() {

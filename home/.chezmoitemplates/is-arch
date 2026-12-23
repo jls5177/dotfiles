@@ -1,0 +1,4 @@
+{{- $release := get .chezmoi "osRelease" | default dict -}}
+{{- $known := has (get . "osid") (list "linux-arch" "linux-cachyos") -}}
+{{- $family := printf "%v %v" (get $release "id") (get $release "idLike") -}}
+{{- and (eq .chezmoi.os "linux") (or $known (regexMatch `(^|[^[:alnum:]_-])arch([^[:alnum:]_-]|$)` $family)) -}}

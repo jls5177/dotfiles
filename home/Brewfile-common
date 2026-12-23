@@ -8,8 +8,7 @@
 # are installed first.
 
 # --- Taps ---
-tap "bgreenwell/lstr"
-tap "charmbracelet/tap"
+tap "hashicorp/tap"
 
 # --- Shell / terminal utilities ---
 brew "asciinema"     # Record and share terminal sessions
@@ -21,7 +20,13 @@ brew "feh"           # X11 image viewer
 brew "glances"       # top/htop alternative
 brew "lnav"          # Log file viewer/analyzer
 brew "viu"           # Terminal image viewer
-brew "bgreenwell/lstr/lstr", trusted: true  # Fast directory tree viewer
+brew "lstr"          # Fast directory tree viewer
+brew "byobu"
+brew "dos2unix"
+brew "glow"
+brew "moreutils"
+brew "mosh"
+brew "p7zip"
 
 # --- Search / data wrangling ---
 brew "ripgrep"       # Fast grep replacement
@@ -35,12 +40,19 @@ brew "node"          # Node.js runtime
 brew "fnm"           # Fast Node.js version manager
 brew "pyenv"         # Python version management
 brew "meson"         # Fast, user-friendly build system
+brew "actionlint"
+brew "git-lfs"
+brew "just"
+brew "mise"
+brew "ninja"
+brew "shellcheck"
 
 # --- Python ---
 brew "tox"           # Virtualenv-based test runner
 brew "pdm"           # Python package/dependency manager
 brew "hatch"         # Python project management
 brew "jupyterlab"    # JupyterLab notebook environment
+brew "pipx"
 
 # --- Docs / diagrams ---
 brew "pandoc"           # Markup format conversion
@@ -48,16 +60,17 @@ brew "pandoc-crossref"  # Pandoc numbering/cross-referencing filter
 brew "plantuml"         # UML diagrams
 
 # --- Cloud / dev tooling ---
-brew "azure-cli"     # Microsoft Azure CLI
 brew "gh"            # GitHub CLI
+brew "gnupg"
 brew "gnutls"        # GNU TLS library
+brew "helm"
+brew "iperf3"
+brew "opentofu"
 brew "rclone"        # Rsync for cloud storage
 brew "repo"          # Android repo tool
 brew "west"          # Zephyr meta-tool
-
-# --- Charm tools ---
-brew "charmbracelet/tap/charm", trusted: true  # Charm cloud/host tool
-brew "skate"                                    # Charm personal key-value store
+brew "hashicorp/tap/vault", trusted: true
+brew "skate"        # Charm personal key-value store
 
 # --- go / npm packages (require the runtimes above) ---
 go "github.com/charmbracelet/gum"  # Glamorous shell scripts

@@ -5,10 +5,10 @@ set -euo pipefail
 IFS=$'\n\t'
 
 # Install the Rust toolchain via the official rustup installer (https://rustup.rs)
-# rather than Homebrew, so it behaves identically on macOS, Ubuntu, and Arch.
+# on macOS and Ubuntu; Arch uses its native rustup package.
 # PATH is handled by the selected shell's configuration.
 
-{{ if or (eq .chezmoi.os "darwin") (eq .chezmoi.os "linux") }}
+{{ if and (or (eq .chezmoi.os "darwin") (eq .chezmoi.os "linux")) (ne (includeTemplate "is-arch" .) "true") }}
 if command -v rustup >/dev/null 2>&1 || [ -x "${HOME}/.cargo/bin/rustup" ]; then
   echo "rustup already installed, skipping"
 else

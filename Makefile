@@ -36,6 +36,7 @@ help:
 	@echo "  unlock       Unlock and apply secrets (age passphrase once)"
 	@echo "  lock         Remove the cached age identity"
 	@echo "  rekey        Rotate to PQ age (optional REKEY_FILES='.path ...')"
+	@echo "  save-secret  Save a local file encrypted: make save-secret FILE=..."
 	@echo "  ssh-keys     Generate missing per-machine SSH keys"
 	@echo "  work-auth    Test and enable Azure DevOps credentials"
 	@echo "  install-tools  Install required tools (homebrew, chezmoi, age)"
@@ -55,7 +56,7 @@ help:
 # export DST_DIR?=$(HOME)/test_home
 
 export CFG_FILE?=$(HOME)/.config/chezmoi/jls5177-default/chezmoi.yaml
-export TARGET
+export TARGET FILE
 
 export DRYRUN?=false
 
@@ -104,7 +105,7 @@ status:
 .PHONY: status-secrets
 status-secrets: status
 
-.PHONY: diff cat unlock lock rekey ssh-keys work-auth
+.PHONY: diff cat unlock lock rekey save-secret ssh-keys work-auth
 diff:
 	@$(SCRIPTS_DIR)/chez.sh diff --exclude externals
 
@@ -117,6 +118,9 @@ unlock lock:
 
 rekey:
 	@bash "$(SCRIPTS_DIR)/secrets.sh" rekey $(REKEY_FILES)
+
+save-secret:
+	@$(SCRIPTS_DIR)/chez.sh save-secret "$$FILE"
 
 ssh-keys:
 	@bash "$(SCRIPTS_DIR)/ssh-keys.sh"

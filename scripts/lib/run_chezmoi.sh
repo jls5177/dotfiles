@@ -81,7 +81,7 @@ init_config() {
 export DOTFILES_UNLOCKED=false
 if age::cached "$HOME/.config/chezmoi/age-identity.txt" "$SRC_DIR/home/age-recipients.txt"; then
   DOTFILES_UNLOCKED=true
-else
+elif [[ "$cmd" != save-secret ]]; then
   printf 'dotfiles: encrypted files skipped; run make unlock.\n' >&2
 fi
 
@@ -159,5 +159,12 @@ case "$cmd" in
   add)
     # Encryption needs only the public recipients file.
     run add --no-tty --error-on-conflict ${args[@]+"${args[@]}"} ;;
+  save-secret)
+    [[ ${#args[@]} == 1 && -n "${args[0]}" ]] || fail 'Usage: make save-secret FILE=path'
+    if [[ "${DRYRUN:-false}" == true ]]; then
+      printf 'DRYRUN save-secret (no changes)\n'
+    else
+      exec python3 "$SCRIPTS_ROOT/save_secret.py" "$SRC_DIR/home" "${DST_DIR:-$HOME}" "${args[0]}" "${base[@]}"
+    fi ;;
   *) fail "Unsupported wrapper command: $cmd. Use raw chezmoi for advanced commands." ;;
 esac

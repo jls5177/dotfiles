@@ -215,9 +215,11 @@ ASK=1 make reinit
 The included makefile is a thin wrapper around Chezmoi commands. Here is a brief breakdown of each supported goal:
 
 * `init` -> `chezmoi init`
-* `apply` -> applies public files, encrypted files, then hooks. A Terminal gets
-  Chezmoi's conflict choices for public files only; encrypted conflicts are
-  reported by name and never prompt. Check `make status` if either pass fails.
+* `apply` -> applies public files, encrypted files, then hooks. In a Terminal,
+  public conflicts offer `diff`, `overwrite`, `overwrite all`, `skip`, `skip all`,
+  and `quit`. Overwrite backs up the file; quit stops before applying anything.
+  Encrypted conflicts are name-only and never prompt. If files are left unapplied,
+  hooks do not run; check `make status` before retrying.
 * `status` / `diff` -> changes, with unlocked secrets shown by name/status only
 * `status-secrets` -> compatibility alias for `status`
 * `verify` -> `chezmoi verify`
@@ -227,8 +229,10 @@ Run `make help` for the full list including supported variables.
 
 Before overwriting an existing file that Chezmoi has never recorded, apply
 backs it up to `~/.local/state/dotfiles/backup/<timestamp>/`, preserving its
-mode or symlink. Directory metadata can change, but apply refuses to remove
-or replace whole directory trees without you moving them aside first.
+mode or symlink. Exact externals may prune obsolete directories after backing
+up unrecorded files (up to 4,096 entries and 64 MiB per subtree). Other
+directory removals or replacements are skipped with a message; unrelated files
+still apply.
 
 ### Helper Scripts
 
@@ -303,8 +307,10 @@ Raw `chezmoi diff` excludes encrypted files by default; do not override its
 exclusions. Use `make diff` to see encrypted changes by name.
 
 ```shell
-# add/update an encrypted secret
-./scripts/chez.sh add --encrypt ~/.config/dotfiles/vault.env
+# Add/update an encrypted secret without unlocking:
+make save-secret FILE=~/.config/dotfiles/vault.env
+# Refresh the seed without overwriting a running rclone configuration:
+make save-secret FILE=~/.config/rclone/rclone.conf
 
 # explicitly print target contents (including plaintext if unlocked)
 make cat TARGET=.config/dotfiles/vault.env
@@ -320,10 +326,12 @@ pass quoted paths directly to `bash scripts/secrets.sh rekey`. Do not run
 concurrent apply, Git operations, or file edits during rotation. Review and
 commit the new ciphertexts, recipients file, and key bundle together. Rotating
 age does not revoke credentials or remove the old ciphertext from Git history.
-Plaintext rotation staging stays under `~/.config/chezmoi`. If a power failure
-or forced kill interrupts rotation, verify the source and cache before using
-them again. The next `make unlock`, `make rekey`, or `make lock` removes stale
-staging; it cannot repair an interrupted sequence of repository renames.
+Plaintext rotation staging stays under `~/.config/chezmoi`. Before publication,
+stale staging is removed automatically. If publication started or rollback
+failed, `make unlock`, `make rekey`, and `make lock` stop and identify the
+recovery directories. Keep both directories until you have restored or
+completed and verified the set. The repository staging directory's `paths`
+file maps the numbered backups to source paths in NUL-delimited order.
 
 For future secret-dependent templates and scripts, use
 `eq (includeTemplate "unlocked" .) "true"` as a render-time guard. The wrapper

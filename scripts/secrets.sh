@@ -45,19 +45,20 @@ cleanup() {
   trap '' HUP INT TERM
   if [[ "$committed" == false ]]; then
     for ((i=${#rollback[@]}-1; i>=0; i--)); do
-      if ! mv -f "${backups[i]}" "${rollback[i]}"; then
+      if ! cp -p "${backups[i]}" "${backups[i]}.restore" ||
+         ! mv -f "${backups[i]}.restore" "${rollback[i]}"; then
         failed=true
       fi
     done
   fi
   if [[ "$failed" == true ]]; then
-    printf 'dotfiles: rollback incomplete; ciphertext recovery files retained in %s.\n' "$publication" >&2
+    printf 'dotfiles: rollback incomplete; recovery files retained in %s and %s.\n' "$publication" "$scratch" >&2
     result=1
-  elif [[ -n "$publication" ]]; then
-    rm -rf "$publication"
+  else
+    [[ -z "$publication" ]] || rm -rf "$publication"
+    [[ -z "$scratch" ]] || rm -rf "$scratch"
+    [[ -z "$cache_stage" ]] || rm -f "$cache_stage"
   fi
-  [[ -z "$scratch" ]] || rm -rf "$scratch"
-  [[ -z "$cache_stage" ]] || rm -f "$cache_stage"
   rm -f "$lock/owner"
   rmdir "$lock"
   exit "$result"
@@ -126,6 +127,7 @@ fi
 tty_required
 scratch=$(age::private_dir "$cache_dir" rekey-identity) || die 'Could not create a private rotation directory.'
 publication=$(age::private_dir "$source_dir" rekey) || die 'Could not stage the public repository files.'
+: > "$publication/transaction-v1"
 mkdir "$scratch/plain" "$scratch/new" "$publication/new" "$publication/old"
 command -v age-keygen >/dev/null || die 'Install age-keygen from age 1.3 or later.'
 age-keygen -pq -o "$scratch/plain/identity" 2>/dev/null || die 'Could not generate a post-quantum age identity.'
@@ -185,10 +187,12 @@ for ((i=0; i<n+2; i++)); do
   cp -p "${sources[i]}" "$publication/old/$i"
   cp "$scratch/new/$i" "$publication/new/$i"
   chmod 644 "$publication/new/$i"
+  printf '%s\0' "${sources[i]#"$source_dir"/}" >> "$publication/paths"
 done
 cache_stage="$scratch/identity"
 cat "$scratch/plain/identity" > "$cache_stage"
 rm -rf "$scratch/plain"
+printf '%s\n' "$scratch" > "$publication/publication-started"
 for ((i=0; i<n+2; i++)); do
   rollback+=("${sources[i]}")
   backups+=("$publication/old/$i")

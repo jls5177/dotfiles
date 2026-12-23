@@ -29,6 +29,14 @@ def main():
         os.close(descriptor)
     os.set_inheritable(9, True)
     lock = cache / ".age-operation"
+    for path in source.glob(".rekey.*"):
+        # Older releases did not write a marker. Backups mean they might
+        # already have started publication; do not guess.
+        old = path / "old"
+        if (path / "publication-started").exists() or (
+                not (path / "transaction-v1").exists() and old.is_dir() and any(old.iterdir())):
+            sys.exit(f"dotfiles: interrupted rotation; restore or complete it before retrying. "
+                     f"Recovery files: {path} and {cache}/.rekey-identity.*")
     stale = os.path.lexists(lock)
     remove(lock)
     for parent, pattern in ((source, ".rekey.*"), (cache, ".age-identity.*"), (cache, ".rekey-identity.*")):

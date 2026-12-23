@@ -10,6 +10,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -169,6 +170,178 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
         self.encrypt(source, self.old_value)
         return source, self.home / ".config/rclone/rclone.conf"
 
+    def exact_external(self):
+        archive = self.base / "local.tar"
+        member = self.base / "current-plugin"
+        member.write_text("current\n")
+        with tarfile.open(archive, "w") as tar:
+            tar.add(member, "plugins/current")
+        (self.source / ".chezmoiexternal.toml").write_text(
+            f'[".oh-my-zsh"]\ntype = "archive"\nurl = "{archive.as_uri()}"\nexact = true\n')
+        obsolete = self.home / ".oh-my-zsh/plugins/fig"
+        obsolete.mkdir(parents=True)
+        (obsolete / "user-file").write_text("my custom plugin\n")
+        return obsolete
+
+    def test_exact_external_pruning_and_unrelated_blocked_directory(self):
+        obsolete = self.exact_external()
+        blocked = self.home / ".blocked"
+        blocked.mkdir()
+        (blocked / "saved").touch()
+        (self.source / "dot_blocked").write_text("would replace a directory")
+        (self.source / "run_after_marker").write_text('#!/bin/sh\ntouch "$HOME/hook-ran"\n')
+        result = self.wrapper("apply", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".blocked", result.stderr)
+        self.assertTrue((blocked / "saved").exists())
+        self.assertTrue((self.home / ".public").exists())
+        self.assertFalse(obsolete.exists())
+        self.assertFalse((self.home / "hook-ran").exists())
+        paths = list((self.home / ".local/state/dotfiles/backup").glob("*/.oh-my-zsh/plugins/fig/user-file"))
+        self.assertEqual([path.read_text() for path in paths], ["my custom plugin\n"])
+
+    def test_oversize_external_removal_is_skipped_without_blocking_other_targets(self):
+        obsolete = self.exact_external()
+        large = obsolete / "large"
+        with large.open("wb") as file:
+            file.truncate(64 * 1024 * 1024 + 1)
+        result = self.wrapper("apply", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("backup limit", result.stderr)
+        self.assertTrue(large.exists())
+        self.assertTrue((self.home / ".oh-my-zsh/plugins/current").exists())
+        self.assertTrue((self.home / ".public").exists())
+
+    def test_quit_stops_before_any_later_write_or_hook(self):
+        self.cache_identity()
+        self.wrapper("apply")
+        (self.home / ".public").write_text("edited")
+        (self.source / "dot_z-later").write_text("later")
+        self.encrypt(self.source / "encrypted_dot_z-later-secret.age", self.new_value)
+        (self.source / "run_after_marker").write_text('#!/bin/sh\ntouch "$HOME/hook-ran"\n')
+        code, output = self.tty(BASH, self.repo / "scripts/chez.sh", "apply",
+                                answers=("quit",), prompt=b"/quit", check=False)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("stopped", output)
+        for path in (".z-later", ".z-later-secret", "hook-ran"):
+            self.assertFalse((self.home / path).exists(), path)
+
+    def test_publication_recovery_survives_all_secret_commands(self):
+        self.cache_identity()
+        repo_stage = self.source / ".rekey.interrupted"
+        (repo_stage / "old").mkdir(parents=True)
+        (repo_stage / "old/0").write_bytes(self.encrypted.read_bytes())
+        (repo_stage / "publication-started").touch()
+        key_stage = self.identity.parent / ".rekey-identity.interrupted"
+        key_stage.mkdir()
+        (key_stage / "identity").write_bytes(self.key.read_bytes())
+        for cmd in ("lock", "unlock", "rekey"):
+            result = self.command(BASH, self.repo / "scripts/secrets.sh", cmd, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(str(repo_stage), result.stderr)
+            self.assertTrue((repo_stage / "old/0").exists())
+            self.assertTrue((key_stage / "identity").exists())
+        (repo_stage / "publication-started").unlink()
+        # A legacy staging directory with backups but no marker is ambiguous.
+        result = self.command(BASH, self.repo / "scripts/secrets.sh", "lock", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((repo_stage / "old/0").exists())
+        # New staging explicitly identifies itself as pre-publication.
+        (repo_stage / "transaction-v1").touch()
+        self.command(BASH, self.repo / "scripts/secrets.sh", "lock")
+        self.assertFalse(repo_stage.exists())
+
+    def test_save_secret_updates_seed_and_adds_private_source_without_unlock(self):
+        source, seed = self.add_seed()
+        seed.parent.mkdir(parents=True)
+        seed.write_text("refreshed synthetic credentials\n")
+        result = self.command("make", "save-secret", f"FILE={seed}", cwd=self.repo)
+        self.assertNotIn("refreshed synthetic credentials", result.stdout + result.stderr)
+        self.assertEqual(self.command(self.age, "-d", "-i", self.key, source).stdout, seed.read_text())
+        new = self.home / ".config/dotfiles/local.env"
+        new.parent.mkdir()
+        new.write_text("NEW=synthetic\n")
+        self.command("make", "save-secret", f"FILE={new}", cwd=self.repo)
+        stored = self.source / "dot_config/dotfiles/encrypted_private_local.env.age"
+        self.assertEqual(self.command(self.age, "-d", "-i", self.key, stored).stdout, new.read_text())
+        self.assertFalse(self.identity.exists())
+        previous = source.read_bytes()
+        self.stub("age", 'printf "partial ciphertext"; exit 91')
+        result = self.command("make", "save-secret", f"FILE={seed}", cwd=self.repo, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(source.read_bytes(), previous)
+        self.assertFalse(list(source.parent.glob(".save-secret.*")))
+
+    def test_backup_with_symlinked_home(self):
+        actual = self.home
+        alias = self.base / "home-alias"
+        alias.symlink_to(actual, target_is_directory=True)
+        self.env.update(HOME=str(alias), DST_DIR=str(alias))
+        (actual / ".public").write_text("preexisting\n")
+        self.wrapper("apply")
+        items = list((actual / ".local/state/dotfiles/backup").glob("*/.public"))
+        self.assertEqual([item.read_text() for item in items], ["preexisting\n"])
+
+    def test_legacy_terminal_upgrade_then_silent_noop(self):
+        # Take only public files from the old revision; the fixture has its own age bundle.
+        for name in ("dot_gitconfig", "dot_zshrc.tmpl"):
+            (self.source / name).write_text(self.command(
+                "git", "show", f"8e503dd:home/{name}", cwd=ROOT).stdout)
+        obsolete = self.exact_external()
+        old_plugin = self.source / "dot_oh-my-zsh/plugins/rbfu"
+        old_plugin.mkdir(parents=True)
+        (old_plugin / "recorded").write_text("previously managed\n")
+        external = self.source / ".chezmoiexternal.toml"
+        external_text = external.read_text()
+        external.unlink()
+        _, seed = self.add_seed()
+        self.cache_identity()
+        apply_script = self.repo / "scripts/chez_apply.py"
+        updated_apply = apply_script.read_text()
+        apply_script.write_text(self.command("git", "show", "cfa62c2:scripts/chez_apply.py", cwd=ROOT).stdout)
+        try:
+            self.wrapper("apply")
+        finally:
+            apply_script.write_text(updated_apply)
+        shutil.rmtree(old_plugin)
+        shutil.rmtree(old_plugin.parent.parent)
+        external.write_text(external_text)
+        seed.write_text("synthetic refreshed token\n")
+        for path in (self.home / ".gitconfig", self.home / ".zshrc"):
+            path.write_text(f"locally edited {path.name}\n")
+        ssh = self.home / ".ssh/config"
+        ssh.parent.mkdir()
+        tool = "Host vm\n  Port 1234\n# <<< wavespace managed <<<\n"
+        ssh.write_text("# >>> wavespace managed >>>\n" + tool)
+        hook = self.source / "run_after_80_ssh-include.sh.tmpl"
+        shutil.copy2(ROOT / "home" / hook.name, hook)
+        (self.source / "run_onchange_after_81_fixture.sh").write_text(
+            '#!/bin/sh\nprintf "once\\n" >> "$HOME/fixture-hooks"\n')
+        legacy = ("data:\n  name: Synthetic Owner\n  email: owner@microsoft.com\n"
+                  "  config_state: {headless: true, minimal: false}\n  osid: darwin\n")
+        self.cfg.write_text(legacy)
+        code, output = self.tty(BASH, self.repo / "scripts/chez.sh", "apply",
+                                answers=("overwrite all",), prompt=b"/quit")
+        self.assertEqual(code, 0)
+        self.assertIn("migrating saved configuration", output)
+        self.assertNotIn("TEST_AGE_PROMPT", output)
+        self.assertFalse(obsolete.exists())
+        self.assertFalse((self.home / ".oh-my-zsh/plugins/rbfu").exists())
+        self.assertEqual(ssh.read_text(), "Include ~/.ssh/config.d/*.conf\n# >>> wavespace managed >>>\n" + tool)
+        self.assertEqual(seed.read_text(), "synthetic refreshed token\n")
+        backups = list((self.home / ".local/state/dotfiles/backup").iterdir())
+        self.assertEqual(len(backups), 1)
+        backup = backups[0]
+        for name in (".gitconfig", ".zshrc"):
+            self.assertEqual((backup / name).read_text(), f"locally edited {name}\n")
+        self.assertFalse((backup / ".oh-my-zsh/plugins/rbfu").exists())
+        probe = [ssh, seed, self.home / ".gitconfig", self.home / ".zshrc", self.home / "fixture-hooks"]
+        before = [path.stat().st_mtime_ns for path in probe]
+        _, output = self.tty(BASH, self.repo / "scripts/chez.sh", "apply")
+        self.assertEqual(output, "")
+        self.assertEqual([path.stat().st_mtime_ns for path in probe], before)
+        self.assertEqual(probe[-1].read_text(), "once\n")
+
     def test_tty_public_conflict_does_not_hide_encrypted_result(self):
         self.cache_identity()
         self.wrapper("apply")
@@ -190,7 +363,7 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
         self.assertNotIn(self.new_value.strip(), output)
         self.assertEqual((self.home / ".other").read_text(), "public follow-up")
         self.assertEqual((self.home / ".other-secret").read_text(), self.new_value)
-        self.assertEqual((self.home / "apply-order").read_text(), "after\n")
+        self.assertFalse((self.home / "apply-order").exists())
         self.assertEqual((self.home / "completions").read_text(), "completed\n")
 
     def test_first_overwrite_backs_up_only_unrecorded_changes(self):

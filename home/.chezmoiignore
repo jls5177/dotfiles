@@ -1,6 +1,9 @@
 # general files within home directory to ignore
 key.txt.age
 age-recipients.txt
+{{- range (env "DOTFILES_APPLY_OMIT" | default "[]" | fromJson) }}
+{{ . }}
+{{- end }}
 Brewfile
 Brewfile-Amzn
 Brewfile-common

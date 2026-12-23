@@ -35,7 +35,7 @@ identity committed at `home/key.txt.age`.
 
 ```shell
 # Add/update an encrypted secret (uses the public recipient, no passphrase)
-./scripts/chez.sh add --encrypt ~/.config/dotfiles/vault.env
+make save-secret FILE=~/.config/dotfiles/vault.env
 
 # Unlock once, view changes without secret contents, then optionally lock again
 make unlock

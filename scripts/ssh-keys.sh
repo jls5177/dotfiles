@@ -17,7 +17,7 @@ trap 'rm -f "$lock/key" "$lock/key.pub"; rmdir "$lock"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-comment="$(id -un)@$(hostname)"
+comment="$(id -un)@$(uname -n)"
 
 generate() {
   local type="$1" key="$ssh_dir/$2"

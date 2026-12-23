@@ -26,6 +26,9 @@ else
     ansi --green "Homebrew not installed. Installing..."
     util::install_homebrew "$(util::homebrew_prefix)"
 fi
+if ! util::is_available python3; then
+    brew install python
+fi
 
 if [[ "${host_os}" == darwin ]]; then
     # Install Chezmoi

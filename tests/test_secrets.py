@@ -17,6 +17,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 CHEZMOI = shutil.which(os.environ.get("CHEZMOI", "chezmoi"))
+BASH = "/bin/bash"
 
 
 class Isolated(unittest.TestCase):
@@ -42,7 +43,7 @@ class Isolated(unittest.TestCase):
             "XDG_CACHE_HOME": str(self.base / "cache"),
             "XDG_STATE_HOME": str(self.base / "state"),
             "XDG_DATA_HOME": str(self.base / "data"),
-            "TMPDIR": str(self.base), "TERM": "xterm", "LC_ALL": "C",
+            "TMPDIR": str(self.base), "TERM": "dumb", "LC_ALL": "C",
             "CFG_FILE": str(self.cfg), "SRC_DIR": str(self.repo),
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig"),
         }
@@ -55,7 +56,7 @@ class Isolated(unittest.TestCase):
         subprocess.run(["git", "init", "-q", self.repo], env=self.env, check=True)
         self.stub("brew", "exit 0")
         self.stub("cc", "exit 0")
-        (self.source / ".chezmoiignore").write_text("key.txt.age\nage-recipients.txt\n")
+        shutil.copy2(ROOT / "home/.chezmoiignore", self.source / ".chezmoiignore")
 
     def stub(self, name, body):
         path = self.bin / name
@@ -70,7 +71,7 @@ class Isolated(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def tty(self, *args, answers=(), check=True):
+    def tty(self, *args, answers=(), prompt=b"TEST_AGE_PROMPT", check=True):
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(self.home)
@@ -92,8 +93,8 @@ class Isolated(unittest.TestCase):
                 if not chunk:
                     break
                 output += chunk
-                while sent < len(answers) and output.count(b"TEST_AGE_PROMPT") > sent:
-                    os.write(fd, answers[sent].encode() + b"\n")
+                while sent < len(answers) and output.count(prompt) > sent:
+                    os.write(fd, answers[sent].encode() + b"\r")
                     sent += 1
             else:
                 os.killpg(pid, signal.SIGKILL)
@@ -108,7 +109,7 @@ class Isolated(unittest.TestCase):
         return os.waitstatus_to_exitcode(status), text
 
     def wrapper(self, *args, check=True):
-        return self.command("bash", self.repo / "scripts/chez.sh", *args, check=check)
+        return self.command(BASH, self.repo / "scripts/chez.sh", *args, check=check)
 
     def raw(self, *args, check=True):
         return self.command(CHEZMOI, "--config", self.cfg, "--source", self.repo,
@@ -158,13 +159,127 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
     def encrypt(self, path, value):
         self.command(self.age, "-a", "-R", self.recipient, "-o", path, input=value)
 
+    def cache_identity(self):
+        self.identity.parent.mkdir(parents=True, exist_ok=True)
+        self.identity.write_bytes(self.key.read_bytes())
+
+    def add_seed(self):
+        source = self.source / "dot_config/rclone/create_encrypted_private_rclone.conf.age"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        self.encrypt(source, self.old_value)
+        return source, self.home / ".config/rclone/rclone.conf"
+
+    def test_tty_public_conflict_does_not_hide_encrypted_result(self):
+        self.cache_identity()
+        self.wrapper("apply")
+        (self.home / ".public").write_text("reviewer public edit\n")
+        (self.home / self.target).write_text("encrypted conflict sentinel\n")
+        (self.source / "dot_other").write_text("public follow-up")
+        self.encrypt(self.source / "encrypted_dot_other-secret.age", self.new_value)
+        (self.source / "run_after_check-order.sh").write_text(
+            '#!/bin/sh\nset -eu\ntest -f "$HOME/.other"\n'
+            'test -f "$HOME/.other-secret"\necho after >> "$HOME/apply-order"\n')
+        self.env["TERM"] = "dumb"
+        rc, output = self.tty(BASH, self.repo / "scripts/chez.sh", "apply",
+                              answers=("diff", "skip"), prompt=b"/quit", check=False)
+        self.assertNotEqual(rc, 0, output)
+        self.assertIn("reviewer public edit", output)
+        self.assertIn("public", output)
+        self.assertIn("encrypted", output)
+        self.assertNotIn("encrypted conflict sentinel", output)
+        self.assertNotIn(self.new_value.strip(), output)
+        self.assertEqual((self.home / ".other").read_text(), "public follow-up")
+        self.assertEqual((self.home / ".other-secret").read_text(), self.new_value)
+        self.assertEqual((self.home / "apply-order").read_text(), "after\n")
+        self.assertEqual((self.home / "completions").read_text(), "completed\n")
+
+    def test_first_overwrite_backs_up_only_unrecorded_changes(self):
+        self.wrapper("apply")
+        (self.home / ".public").write_text("recorded edit")
+        (self.source / "dot_new").write_text("new contents")
+        new = self.home / ".new"
+        new.write_text("preexisting contents")
+        new.chmod(0o640)
+        (self.source / "symlink_dot_link").write_text(".new")
+        (self.home / ".link").symlink_to(".public")
+        (self.source / "dot_same").write_text("same")
+        (self.home / ".same").write_text("same")
+        result = self.wrapper("apply", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("backup", result.stderr)
+        snapshots = list((self.home / ".local/state/dotfiles/backup").iterdir())
+        self.assertEqual(len(snapshots), 1)
+        snapshot = snapshots[0]
+        self.assertEqual(stat.S_IMODE(snapshot.stat().st_mode), 0o700)
+        self.assertEqual({item.name for item in snapshot.iterdir()}, {".new", ".link"})
+        self.assertEqual((snapshot / ".new").read_text(), "preexisting contents")
+        self.assertEqual(stat.S_IMODE((snapshot / ".new").stat().st_mode), 0o640)
+        self.assertEqual(os.readlink(snapshot / ".link"), ".public")
+        self.assertEqual(new.read_text(), "new contents")
+        self.wrapper("apply", check=False)
+        self.assertEqual(list(snapshot.parent.iterdir()), snapshots)
+
+    def test_seed_never_touches_existing_file_and_is_skipped_by_locked_cat(self):
+        _, seed = self.add_seed()
+        self.assertEqual(self.wrapper("cat", seed).stdout, "")
+        self.cache_identity()
+        self.wrapper("apply")
+        self.assertEqual(seed.read_text(), self.old_value)
+        seed.write_text("test token refresh")
+        seed.chmod(0o640)
+        before = seed.stat().st_mtime_ns
+        self.wrapper("apply")
+        self.assertEqual(seed.read_text(), "test token refresh")
+        self.assertEqual((seed.stat().st_mtime_ns, stat.S_IMODE(seed.stat().st_mode)), (before, 0o640))
+        self.assertNotIn("rclone.conf", self.wrapper("status").stdout)
+
+    def test_rotated_recipient_counts_as_locked(self):
+        self.cache_identity()
+        self.wrapper("apply")
+        rotated = self.base / "rotated"
+        self.command("age-keygen", "-pq", "-o", rotated)
+        self.recipient.unlink()
+        self.command("age-keygen", "-y", "-o", self.recipient, rotated)
+        self.encrypted.unlink()
+        self.encrypt(self.encrypted, self.new_value)
+        for cmd in ("apply", "status"):
+            result = self.wrapper(cmd)
+            self.assertEqual(result.stderr.count("run make unlock"), 1)
+        self.assertEqual((self.home / self.target).read_text(), self.old_value)
+
+    def test_stale_age_lock_and_locked_rekey_from_home(self):
+        source, seed = self.add_seed()
+        self.wrapper("init")
+        seed.parent.mkdir(parents=True)
+        seed.write_text("current seed")
+        (self.home / self.target).write_text("current other secret")
+        self.identity.parent.mkdir(parents=True, exist_ok=True)
+        lock = self.identity.parent / ".age-operation"
+        lock.mkdir()
+        (lock / "owner").write_text("999999 Thu Jan 1 00:00:00 1970\n")
+        leftovers = [self.source / ".rekey.stale",
+                     self.identity.parent / ".age-identity.stale",
+                     self.identity.parent / ".rekey-identity.stale"]
+        for path in leftovers:
+            path.mkdir()
+            (path / "old").write_text("synthetic residue")
+        _, output = self.tty(BASH, self.repo / "scripts/secrets.sh", "rekey", answers=("correct",))
+        self.assertIn("stale", output)
+        self.assertFalse(any(path.exists() for path in leftovers))
+        self.assertEqual(self.command(self.age, "-d", "-i", self.identity, source).stdout, "current seed")
+        for path in leftovers:
+            path.mkdir()
+        self.command(BASH, self.repo / "scripts/secrets.sh", "lock")
+        self.assertFalse(any(path.exists() for path in leftovers))
+        self.assertFalse(self.identity.exists())
+
     def test_locked_no_read_with_pipe_or_controlling_tty(self):
         for args in (("init",), ("apply",), ("status",), ("diff",),
                      ("verify",), ("cat", self.target)):
             with self.subTest(args=args):
                 result = self.wrapper(*args)
                 self.assertEqual((result.stdout + result.stderr).count("run make unlock"), 1)
-                _, output = self.tty("bash", self.repo / "scripts/chez.sh", *args)
+                _, output = self.tty(BASH, self.repo / "scripts/chez.sh", *args)
                 self.assertEqual(output.count("run make unlock"), 1)
                 self.assertNotIn("TEST_AGE_PROMPT", output)
         self.assertTrue((self.home / ".public").exists())
@@ -175,7 +290,21 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("run make unlock", result.stderr)
 
-    def test_dryrun_and_single_exclusion_flag(self):
+    def test_bash32_init_without_arguments_and_dryrun_exclusions(self):
+        # Bash 3.2 + ASK uses an empty init argument array.
+        self.env["ASK"] = "1"
+        self.cache_identity()
+        self.cfg.parent.mkdir()
+        self.stub("chezmoi", """
+[ "$5" = --debug=false ] || exit 3
+printf 'initialized\\n' > "$CFG_FILE"
+""")
+        self.wrapper("init")
+        self.assertTrue(self.cfg.exists())
+        (self.bin / "chezmoi").unlink()
+        self.identity.unlink()
+        self.env.pop("ASK")
+        self.cfg.unlink()
         self.env["DRYRUN"] = "true"
         preview = self.command("make", "apply", cwd=self.repo)
         self.assertIn("DRYRUN chezmoi", preview.stdout)
@@ -189,29 +318,29 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
 
     def test_wrong_passphrase_then_idempotent_unlock_and_lock(self):
         script = self.repo / "scripts/secrets.sh"
-        result = self.command("bash", script, "unlock", check=False)
+        result = self.command(BASH, script, "unlock", check=False)
         self.assertNotEqual(result.returncode, 0)
-        code, output = self.tty("bash", script, "unlock", answers=("incorrect",), check=False)
+        code, output = self.tty(BASH, script, "unlock", answers=("incorrect",), check=False)
         self.assertNotEqual(code, 0, output)
         self.assertEqual(list(self.identity.parent.iterdir()), [])
         self.wrapper("apply")
-        self.tty("bash", script, "unlock", answers=("correct",))
+        self.tty(BASH, script, "unlock", answers=("correct",))
         self.assertEqual(stat.S_IMODE(self.identity.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.identity.parent.stat().st_mode), 0o700)
         deployed = self.home / self.target
         self.assertEqual(deployed.read_text(), self.old_value)
         before = deployed.stat().st_mtime_ns
-        result = self.command("bash", script, "unlock")
+        result = self.command(BASH, script, "unlock")
         self.assertIn("already unlocked", result.stdout)
         self.wrapper("apply")
         self.assertEqual(deployed.stat().st_mtime_ns, before)
         self.assertEqual((self.home / "completions").read_text(), "completed\n")
-        self.command("bash", script, "lock")
+        self.command(BASH, script, "lock")
         self.assertFalse(self.identity.exists())
         self.assertEqual(deployed.read_text(), self.old_value)
 
     def test_status_and_diff_never_print_either_secret(self):
-        self.tty("bash", self.repo / "scripts/secrets.sh", "unlock", answers=("correct",))
+        self.tty(BASH, self.repo / "scripts/secrets.sh", "unlock", answers=("correct",))
         (self.home / self.target).write_text(self.new_value)
         (self.home / ".public").write_text("changed public file\n")
         self.env["VERBOSE"] = "2"
@@ -226,12 +355,12 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
 
     def test_rekey_rollback_and_full_length_pq_recipient(self):
         script = self.repo / "scripts/secrets.sh"
-        self.tty("bash", script, "unlock", answers=("correct",))
+        self.tty(BASH, script, "unlock", answers=("correct",))
         (self.home / self.target).write_text(self.new_value)
         paths = self.bundle, self.recipient, self.encrypted, self.identity
         before = [path.read_bytes() for path in paths]
         self.env["FAIL_REKEY_VERIFY"] = "1"
-        code, output = self.tty("bash", script, "rekey", self.target,
+        code, output = self.tty(BASH, script, "rekey", self.target,
                                 answers=("correct",), check=False)
         self.assertNotEqual(code, 0, output)
         self.assertIn("Verification failed", output)
@@ -244,7 +373,7 @@ esac'''.replace("echo TEST_AGE_PROMPT", "echo TEST_AGE_PROMPT >&2"))
 case "$*" in *"/new/"*"/$FAIL_REKEY_RENAME") exit 75 ;; esac
 exec /bin/mv "$@"
 ''')
-        code, output = self.tty("bash", script, "rekey", self.target,
+        code, output = self.tty(BASH, script, "rekey", self.target,
                                 answers=("correct",), check=False)
         self.assertNotEqual(code, 0, output)
         self.assertEqual([path.read_bytes() for path in paths], before)
@@ -252,7 +381,7 @@ exec /bin/mv "$@"
         self.assertEqual(list(self.identity.parent.iterdir()), [self.identity])
         (self.bin / "mv").unlink()
         self.env.pop("FAIL_REKEY_RENAME")
-        self.tty("bash", script, "rekey", self.target, answers=("correct",))
+        self.tty(BASH, script, "rekey", self.target, answers=("correct",))
         self.assertTrue(self.recipient.read_text().startswith("age1pq1"))
         self.assertGreater(len(self.recipient.read_text()), 1900)
         self.assertEqual(self.wrapper("cat", self.target).stdout, self.new_value)
@@ -272,7 +401,7 @@ exec /bin/mv "$@"
         for kind in ("rsa", "ecdsa"):
             for suffix in ("", ".pub"):
                 (ssh_source / f"symlink_id_{kind}{suffix}").write_text(f"id_{kind}_msft{suffix}")
-        self.tty("bash", self.repo / "scripts/secrets.sh", "unlock", answers=("correct",))
+        self.tty(BASH, self.repo / "scripts/secrets.sh", "unlock", answers=("correct",))
         ssh = self.home / ".ssh"
         before = {path.name: os.readlink(path) if path.is_symlink() else path.read_bytes()
                   for path in ssh.iterdir()}

@@ -6,7 +6,7 @@ import shutil
 import stat
 import unittest
 
-from test_secrets import Isolated, ROOT
+from test_secrets import BASH, Isolated, ROOT
 
 
 class Profiles(Isolated):
@@ -21,6 +21,8 @@ class Profiles(Isolated):
                 shutil.copy2(source, self.source / name)
         (self.source / "scripts").mkdir()
         shutil.copy2(ROOT / "home/scripts/executable_git-credential-azdo-lab", self.source / "scripts")
+        for hook in (ROOT / "home").glob("run_*ssh-include*.tmpl"):
+            shutil.copy2(hook, self.source)
 
     def test_legacy_make_migration_preserves_data_and_backup(self):
         self.env["USER"] = "simonjus"
@@ -81,6 +83,8 @@ data:
             ("https://team.visualstudio.com/project/_git/repo", work),
             ("git@ssh.dev.azure.com:v3/team/project/repo", work),
             ("team@vs-ssh.visualstudio.com:v3/team/project/repo", work),
+            ("ssh://git@ssh.dev.azure.com/v3/team/project/repo", work),
+            ("ssh://team@vs-ssh.visualstudio.com/project/repo", work),
             ("https://dev.azure.com.example.invalid/team/repo", personal),
             ("git@ssh.dev.azure.com:v2/team/project/repo", personal),
         )
@@ -104,88 +108,104 @@ data:
         self.assertEqual(self.command(*git, "config", "user.email").stdout.strip(), personal)
         self.assertNotIn("git-credential-azdo-lab", local.read_text())
 
-    def test_ssh_migration_equivalence_and_macos_kex(self):
+    def test_first_apply_migration_honors_overrides(self):
+        self.cfg.parent.mkdir()
+        self.cfg.write_text("data:\n  name: Saved\n  email: saved@microsoft.com\n"
+                            "  config_state: {headless: true, minimal: false, shell: zsh}\n")
+        self.env.update(DOTFILES_WORK="0", DOTFILES_SHELL="fish", DOTFILES_MINIMAL="1")
+        self.wrapper("apply")
+        data = json.loads(self.raw("data").stdout)
+        self.assertFalse(data["work"])
+        self.assertEqual(data["config_state"], {"headless": True, "minimal": True, "shell": "fish"})
+        self.assertEqual(data["email_work"], "saved@microsoft.com")
+        self.env["DOTFILES_MINIMAL"] = "0"
+        self.wrapper("init")
+        self.assertFalse(json.loads(self.raw("data").stdout)["config_state"]["minimal"])
+
+    def test_ssh_key_comment_uses_uname_not_hostname(self):
+        self.stub("uname", '[ "$1" = -n ] && echo test-node')
+        self.stub("hostname", "echo incorrect-host; exit 99")
+        self.stub("ssh-keygen", '''
+[ "$1" != '-?' ] || exit 1
+printf 'TEST_AGE_PROMPT\\n'
+read -r ignored
+while [ "$1" != -C ]; do shift; done
+comment=$2
+while [ "$1" != -f ]; do shift; done
+printf 'private fixture\\n' > "$2"
+printf 'ssh-ed25519 PUBLIC %s\\n' "$comment" > "$2.pub"
+''')
+        _, output = self.tty(BASH, self.repo / "scripts/ssh-keys.sh", answers=("",))
+        self.assertIn("@test-node", output)
+
+    def test_ssh_include_preserves_tool_bytes_and_followup_edits(self):
         ssh = self.home / ".ssh"
         ssh.mkdir()
         config = ssh / "config"
-        original = """# Keep these bytes
-Host alpha overlap
-  User preferred
-  Port 2345
-
-# >>> test managed
-Host beta overlap
-  User tool
-  Port 3456
-# <<< test managed
-
-Host beta gamma
-  User fallback
-  Port 4567
-
-# BEGIN another tool managed
-Host delta
-  User another
-# END another tool managed
-
-Match host delta
-  Port 5678
-
-Host *
-  Compression yes
-"""
-        config.write_text(original)
-        self.wrapper("init")
-        result = self.wrapper("apply")
-        self.assertIn("keeping existing SSH config", result.stderr)
-        self.assertEqual(config.read_text(), original)
-        aliases = ("alpha", "overlap", "beta", "gamma", "delta", "unlisted")
-        # OpenSSH obtains ~/ from getpwuid, not $HOME. Translate includes only
-        # in disposable test copies, keeping the installed config untouched.
-        fixture = self.base / "ssh-config"
-
-        def expanded(source, output):
-            output.write_text(source.read_text().replace("~/.ssh/", f"{ssh}/")
-                              .replace("Include config.d/", f"Include {ssh}/config.d/"))
-
-        expanded(config, fixture)
-        resolved = {host: self.command("ssh", "-G", "-F", fixture, host).stdout for host in aliases}
-        migration = self.repo / "scripts/ssh_migrate.py"
-        self.command("python3", migration)
-        self.assertEqual(config.read_text(), original)
-        self.assertFalse((ssh / "config.d/local.conf").exists())
-        self.command("python3", migration, "--apply")
-        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(ssh.stat().st_mode), 0o700)
-        backups = list(ssh.glob("config.pre-dotfiles.*"))
-        self.assertEqual([p.read_text() for p in backups], [original])
-        for tool in ("test", "another tool"):
-            self.assertFalse(any(tool + " managed" in p.read_text() for p in ssh.glob("config.d/*.conf")))
-            self.assertTrue(any(tool + " managed" in p.read_text() for p in ssh.glob("config.d/*.inc")))
-        local = ssh / "config.d/local.conf"
-        self.assertLess(local.read_text().index("Host alpha"), local.read_text().index("Host beta gamma"))
-        expanded(local, local)
-        expanded(config, fixture)
-        for host in aliases:
-            self.assertEqual(self.command("ssh", "-G", "-F", fixture, host).stdout, resolved[host])
-        self.command("python3", migration, "--apply")
-        self.assertEqual(list(ssh.glob("config.pre-dotfiles.*")), backups)
+        include = b"Include ~/.ssh/config.d/*.conf\n"
+        original = (b"# local settings\r\nHost studio\n  User before\n"
+                    b"# >>> wavespace managed >>>\nHost vm\n  Port 1234\n"
+                    b"# <<< wavespace managed <<<\n"
+                    b"Host explicit\n  KexAlgorithms curve25519-sha256\n"
+                    b"Host *\n  Compression yes")
+        config.write_bytes(original + b"\n" + include)
+        apply = self.wrapper("apply")
+        self.assertEqual(config.read_bytes(), include + original + b"\n")
+        backup = ssh / "config.pre-dotfiles"
+        self.assertEqual(backup.read_bytes(), original + b"\n" + include)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        self.assertNotIn(".ssh/config\n", self.wrapper("managed").stdout)
+        if shutil.which("ssh") and "darwin" == json.loads(self.raw("data").stdout)["osid"]:
+            self.assertIn("KexAlgorithms", apply.stdout + apply.stderr)
+        rewritten = config.read_bytes().replace(b"1234", b"4321")
+        config.write_bytes(rewritten)
         self.wrapper("apply")
-        expanded(config, fixture)
+        self.assertEqual(config.read_bytes(), rewritten)
+        self.assertEqual(backup.read_bytes(), original + b"\n" + include)
+        # OpenSSH resolves ~ using the account database, not the fixture HOME.
+        fixture = self.base / "ssh-config"
+        fixture.write_text(config.read_text().replace("~/.ssh/", f"{ssh}/"))
+        for alias, expected in (("studio", "user before"), ("vm", "port 4321"),
+                                ("explicit", "kexalgorithms curve25519-sha256")):
+            self.assertIn(expected, self.command("ssh", "-G", "-F", fixture, alias).stdout)
+        self.assertNotIn("KexAlgorithms ^", "\n".join(p.read_text() for p in (ssh / "config.d").glob("*.conf")))
+
+    def test_ssh_include_creates_private_config_and_refuses_symlink(self):
+        self.wrapper("apply")
+        config = self.home / ".ssh/config"
+        self.assertEqual(config.read_text(), "Include ~/.ssh/config.d/*.conf\n")
+        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(config.parent.stat().st_mode), 0o700)
+        self.assertFalse((config.parent / "config.pre-dotfiles").exists())
+        config.unlink()
+        other = self.base / "other-config"
+        other.write_text("Host tool\n  Port 3456\n")
+        config.symlink_to(other)
+        result = self.wrapper("apply", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symlink", result.stderr)
+        self.assertTrue(config.is_symlink())
+        self.assertEqual(other.read_text(), "Host tool\n  Port 3456\n")
+
+    def test_macos_kex_only_when_supported(self):
+        self.wrapper("apply")
+        ssh = self.home / ".ssh"
+        target = ".ssh/config.d/99-dotfiles-kex.conf"
+        fixture = self.base / "ssh-config"
         algorithms = self.command("ssh", "-Q", "kex").stdout.splitlines()
         expected_kex = ["mlkem768x25519-sha256", "sntrup761x25519-sha512"]
         if set(expected_kex).issubset(algorithms):
-            # Render the Darwin path even in the Linux test container.
-            result = self.raw("--override-data", '{"chezmoi":{"os":"darwin"}}', "cat", ".ssh/config")
+            result = self.raw("--override-data", '{"chezmoi":{"os":"darwin"}}', "cat", target)
             self.assertIn("KexAlgorithms ^" + ",".join(expected_kex), result.stdout)
-            fixture.write_text(result.stdout.replace("~/.ssh/", f"{ssh}/"))
+            (self.home / target).write_text(result.stdout)
+            fixture.write_text(f"Include {ssh}/config.d/*.conf\n")
             options = self.command("ssh", "-G", "-F", fixture, "unlisted").stdout.splitlines()
             kex = next(line.split()[1] for line in options if line.startswith("kexalgorithms "))
             self.assertEqual(kex.split(",")[:2], expected_kex)
-        result = self.raw("--override-data", '{"chezmoi":{"os":"linux"}}', "cat", ".ssh/config")
+        result = self.raw("--override-data", '{"chezmoi":{"os":"linux"}}', "cat", target)
         self.assertNotIn("KexAlgorithms", result.stdout)
         self.stub("ssh", 'printf "%s\\n" "curve25519-sha256"')
-        result = self.raw("--override-data", '{"chezmoi":{"os":"darwin"}}', "cat", ".ssh/config")
+        result = self.raw("--override-data", '{"chezmoi":{"os":"darwin"}}', "cat", target)
         self.assertNotIn("KexAlgorithms", result.stdout)
 
     def test_azdo_env_is_data_and_helper_found_with_minimal_path(self):
@@ -214,7 +234,7 @@ Host *
 
     def test_work_auth_writes_marker_only_after_success_and_hides_credential(self):
         script = self.repo / "scripts/work-auth.sh"
-        result = self.command("bash", script, check=False)
+        result = self.command(BASH, script, check=False)
         self.assertIn("Unlock secrets first", result.stderr)
         self.identity.parent.mkdir(parents=True)
         self.command("age-keygen", "-o", self.identity)
@@ -231,12 +251,12 @@ printf 'username=synthetic\\npassword=synthetic-not-for-logs\\n'
 """)
         self.stub("vault", "echo synthetic-not-for-logs; exit 1")
         marker = env_file.parent / "work-auth.ready"
-        result = self.command("bash", script, check=False)
+        result = self.command(BASH, script, check=False)
         self.assertIn("run vault login", result.stderr)
         self.assertNotIn("synthetic-not-for-logs", result.stdout + result.stderr)
         self.assertFalse(marker.exists())
         self.stub("vault", "echo synthetic-not-for-logs; exit 0")
-        result = self.command("bash", script)
+        result = self.command(BASH, script)
         self.assertNotIn("synthetic-not-for-logs", result.stdout + result.stderr)
         self.assertTrue(marker.exists())
 

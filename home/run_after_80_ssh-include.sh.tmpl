@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+python3 {{ joinPath .chezmoi.sourceDir ".." "scripts" "ssh_include.py" | quote }} {{ joinPath .chezmoi.destDir ".ssh" "config" | quote }}
+{{- if eq .chezmoi.os "darwin" }}
+if grep -Eiq '^[[:blank:]]*KexAlgorithms([[:blank:]]|=)' {{ joinPath .chezmoi.destDir ".ssh" "config" | quote }}; then
+  printf '%s\n' 'dotfiles: keeping KexAlgorithms from your SSH config; macOS preference not installed.'
+fi
+{{- end }}

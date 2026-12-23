@@ -1,9 +1,0 @@
-{{- includeTemplate "ssh-base" . -}}
-{{- if eq .chezmoi.os "darwin" -}}
-  {{- if lookPath "ssh" -}}
-    {{- $supported := output "ssh" "-Q" "kex" | trim | splitList "\n" -}}
-    {{- if and (has "mlkem768x25519-sha256" $supported) (has "sntrup761x25519-sha512" $supported) -}}
-    {{- printf "    KexAlgorithms ^mlkem768x25519-sha256,sntrup761x25519-sha512\n" -}}
-    {{- end -}}
-  {{- end -}}
-{{- end -}}

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Bootstrap jls5177/dotfiles on a vanilla system (macOS, Ubuntu, Arch).
 #
-# Installs the minimal prerequisites (git, make, age, chezmoi) using the native
+# Installs the minimal prerequisites (git, make, age, chezmoi, Python 3) using the native
 # package manager, clones the repo, and hands off to `make`. This breaks the
 # chicken-and-egg problem where none of make/age/chezmoi exist yet.
 #
@@ -135,18 +135,19 @@ prereqs_macos() {
     info "Installing age + chezmoi via Homebrew"
     brew install age chezmoi
   fi
+  have python3 || brew install python
 }
 
 prereqs_ubuntu() {
   info "Installing git, make, age via apt"
   run_privileged apt-get update -y
-  run_privileged apt-get install -y git make age curl ca-certificates
+  run_privileged apt-get install -y git make age curl ca-certificates python3
   have chezmoi || install_chezmoi_get
 }
 
 prereqs_arch() {
   info "Installing git, make, age, chezmoi via pacman"
-  run_privileged pacman -Sy --needed --noconfirm git make age chezmoi
+  run_privileged pacman -Sy --needed --noconfirm git make age chezmoi python
 }
 
 main() {

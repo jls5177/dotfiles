@@ -23,9 +23,8 @@ running Chezmoi.
 ### Quick start (fresh machine)
 
 On a vanilla **macOS**, **Ubuntu**, or **Arch** system none of `git`, `make`,
-`age`, or `chezmoi` exist yet. The `bootstrap.sh` script installs those prereqs
-with the native package manager, clones this repo, and runs `make` — one command,
-no manual setup:
+`age`, or `chezmoi` may be available. The `bootstrap.sh` script installs those
+prerequisites and Python 3, clones this repo, and runs `make`:
 
 ```shell
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/jls5177/dotfiles/chezmoi/bootstrap.sh)"
@@ -216,13 +215,20 @@ ASK=1 make reinit
 The included makefile is a thin wrapper around Chezmoi commands. Here is a brief breakdown of each supported goal:
 
 * `init` -> `chezmoi init`
-* `apply` -> `chezmoi apply` (skips secrets while locked)
+* `apply` -> applies public files, encrypted files, then hooks. A Terminal gets
+  Chezmoi's conflict choices for public files only; encrypted conflicts are
+  reported by name and never prompt. Check `make status` if either pass fails.
 * `status` / `diff` -> changes, with unlocked secrets shown by name/status only
 * `status-secrets` -> compatibility alias for `status`
 * `verify` -> `chezmoi verify`
 * `help` -> list the available goals and variables
 
 Run `make help` for the full list including supported variables.
+
+Before overwriting an existing file that Chezmoi has never recorded, apply
+backs it up to `~/.local/state/dotfiles/backup/<timestamp>/`, preserving its
+mode or symlink. Directory metadata can change, but apply refuses to remove
+or replace whole directory trees without you moving them aside first.
 
 ### Helper Scripts
 
@@ -288,7 +294,9 @@ may prompt for access afterwards.
 `~/.config/chezmoi/age-identity.txt` (0600), then applies skipped files and
 hooks. It asks for the age passphrase once per machine or key rotation.
 `make lock` removes the cached key, not any secrets already deployed. Keep the
-machine and its backups protected. Raw `chezmoi` using the generated config
+machine and its backups protected. A cached key for an old recipient counts
+as locked. The encrypted `rclone.conf` seeds a missing file only; existing
+files and refreshed tokens are left alone. Raw `chezmoi` using the generated config
 (`--config ~/.config/chezmoi/jls5177-default/chezmoi.yaml`) fails rather than
 prompting when an encrypted file needs a missing identity.
 Raw `chezmoi diff` excludes encrypted files by default; do not override its
@@ -312,27 +320,26 @@ pass quoted paths directly to `bash scripts/secrets.sh rekey`. Do not run
 concurrent apply, Git operations, or file edits during rotation. Review and
 commit the new ciphertexts, recipients file, and key bundle together. Rotating
 age does not revoke credentials or remove the old ciphertext from Git history.
-If a power failure or forced kill interrupts rotation, verify the source and
-cache before using them again. An ignored `home/.rekey.*` directory may still
-contain private staging files; do not publish it.
+Plaintext rotation staging stays under `~/.config/chezmoi`. If a power failure
+or forced kill interrupts rotation, verify the source and cache before using
+them again. The next `make unlock`, `make rekey`, or `make lock` removes stale
+staging; it cannot repair an interrupted sequence of repository renames.
 
 For future secret-dependent templates and scripts, use
-`eq (includeTemplate "unlocked" .) "true"` as a render-time guard. For
+`eq (includeTemplate "unlocked" .) "true"` as a render-time guard. The wrapper
+sets this only after checking the cached recipient. For
 `run_onchange`, put the guarded body inside the template condition; unlocking
 then changes its hash and runs the body.
 
 ### SSH
 
-On a fresh machine, `make apply` installs a private `~/.ssh/config` including
-`~/.ssh/config.d/*.conf` before general defaults. For an existing config, run
-`make ssh-migrate` to preview, then `make ssh-migrate SSH_MIGRATE_ARGS=--apply`
-and `make apply`. Migration keeps a private backup and moves legacy content to
-`config.d/local.conf`, with tool-managed blocks included at their original
-positions. Ambiguous block boundaries are refused rather than reordered.
-Keep private work entries in `config.d/local.conf`; an encrypted
-`config.d/home-lab.conf` can be deployed separately. If a tool still appends to
-the main config, apply leaves it untouched. Move those entries into `config.d`
-and restore the managed main file before resuming updates.
+`make apply` ensures `Include ~/.ssh/config.d/*.conf` appears once before any
+`Host` or `Match` stanza. It creates a missing config at mode 0600, backs up
+an existing config once as `config.pre-dotfiles` before changing it, and
+leaves tools' marked blocks in place. Symlinked config paths are refused.
+Chezmoi manages only its shards in `config.d/`; keep your own files there or
+in the main config. On macOS, explicit `KexAlgorithms` in the main config
+takes precedence over the optional dotfiles preference.
 
 Run `make ssh-keys` in a Terminal. It never replaces existing keys and creates
 Ed25519 and, on supported OpenSSH versions, an ML-DSA/Ed25519 hybrid key. Empty

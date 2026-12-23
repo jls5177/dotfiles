@@ -1,2 +1,1 @@
-{{- $identity := lstat (joinPath .chezmoi.homeDir ".config" "chezmoi" "age-identity.txt") -}}
-{{- if and $identity (eq $identity.type "file") -}}true{{- end -}}
+{{- if eq (env "DOTFILES_UNLOCKED") "true" -}}true{{- end -}}

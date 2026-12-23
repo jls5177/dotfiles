@@ -36,7 +36,6 @@ help:
 	@echo "  unlock       Unlock and apply secrets (age passphrase once)"
 	@echo "  lock         Remove the cached age identity"
 	@echo "  rekey        Rotate to PQ age (optional REKEY_FILES='.path ...')"
-	@echo "  ssh-migrate  Preview SSH migration (SSH_MIGRATE_ARGS=--apply to write)"
 	@echo "  ssh-keys     Generate missing per-machine SSH keys"
 	@echo "  work-auth    Test and enable Azure DevOps credentials"
 	@echo "  install-tools  Install required tools (homebrew, chezmoi, age)"
@@ -105,7 +104,7 @@ status:
 .PHONY: status-secrets
 status-secrets: status
 
-.PHONY: diff cat unlock lock rekey ssh-migrate ssh-keys work-auth
+.PHONY: diff cat unlock lock rekey ssh-keys work-auth
 diff:
 	@$(SCRIPTS_DIR)/chez.sh diff --exclude externals
 
@@ -118,9 +117,6 @@ unlock lock:
 
 rekey:
 	@bash "$(SCRIPTS_DIR)/secrets.sh" rekey $(REKEY_FILES)
-
-ssh-migrate:
-	@python3 "$(SCRIPTS_DIR)/ssh_migrate.py" $(SSH_MIGRATE_ARGS)
 
 ssh-keys:
 	@bash "$(SCRIPTS_DIR)/ssh-keys.sh"

@@ -1,0 +1,13 @@
+{{- if and (eq .chezmoi.os "darwin") (lookPath "ssh") -}}
+  {{- $path := joinPath .chezmoi.destDir ".ssh" "config" -}}
+  {{- $config := lstat $path -}}
+  {{- $explicit := false -}}
+  {{- if and $config (eq $config.type "file") -}}
+    {{- $explicit = regexMatch "(?im)^[ \\t]*KexAlgorithms([ \\t]|=)" (include $path) -}}
+  {{- end -}}
+  {{- $supported := output "ssh" "-Q" "kex" | trim | splitList "\n" -}}
+  {{- if and (not $explicit) (has "mlkem768x25519-sha256" $supported) (has "sntrup761x25519-sha512" $supported) -}}
+Host *
+    KexAlgorithms ^mlkem768x25519-sha256,sntrup761x25519-sha512
+  {{ end -}}
+{{- end -}}

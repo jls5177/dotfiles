@@ -3,7 +3,7 @@
 	email = {{ includeTemplate "personal-email" . | quote }}
 
 {{- if get . "work" }}
-{{- range list "https://dev.azure.com/**" "https://*@dev.azure.com/**" "https://*.visualstudio.com/**" "git@ssh.dev.azure.com:v3/**" "*@vs-ssh.visualstudio.com:v3/**" }}
+{{- range list "https://dev.azure.com/**" "https://*@dev.azure.com/**" "https://*.visualstudio.com/**" "git@ssh.dev.azure.com:v3/**" "*@vs-ssh.visualstudio.com:v3/**" "ssh://git@ssh.dev.azure.com/v3/**" "ssh://*@vs-ssh.visualstudio.com/**" }}
 [includeIf "hasconfig:remote.*.url:{{ . }}"]
 	path = ~/.gitconfig.work
 {{- end }}

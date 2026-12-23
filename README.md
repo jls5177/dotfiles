@@ -155,7 +155,7 @@ options, use `ASK=1 make reinit` followed by `make apply`.
 | PATH, editor, locale, Go/Rust, Agency/CDE/depot_tools | Native Fish environment setup; PATH additions are deduplicated and not written as universal variables |
 | Autosuggestions, highlighting, completion and history | Built into Fish; `prevd`/`nextd` replace directory-history navigation |
 | Prompt | Shared Starship configuration, native initialization in each shell |
-| direnv, fnm, pyenv, mise, fzf, pipx and VS Code hooks | Native Fish hooks when the tools are installed; fzf 0.48+ uses `fzf --fish`, with older key-binding-file fallback |
+| direnv, fnm, pyenv, fzf, pipx and VS Code hooks | Native Fish hooks when the tools are installed; fzf 0.48+ uses `fzf --fish`, with older key-binding-file fallback |
 | Zsh autoenv | Fish uses direnv instead; migrate `.autoenv.zsh` to Bash-compatible `.envrc`, review it, then run `direnv allow`. Enter/leave logic is not mechanically interchangeable |
 | NVM | Fish uses fnm instead. Install the required Node versions with fnm and preserve project `.nvmrc`/`.node-version` files; `nvm.sh` is not sourced |
 | Git aliases, forgit, Kitty shortcuts, extract, wd | Fish aliases/functions; forgit aliases such as `ga`/`gd` retain precedence over plain Git aliases |

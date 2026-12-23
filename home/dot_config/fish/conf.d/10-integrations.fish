@@ -11,9 +11,6 @@ end
 if command -q pyenv
     pyenv init - fish | source
 end
-if command -q mise
-    mise activate fish | source
-end
 if command -q fzf
     set -l fzf_version (fzf --version | string split ' ')[1]
     if test (string split . "$fzf_version")[1] -gt 0; or test (string split . "$fzf_version")[2] -ge 48

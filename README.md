@@ -235,10 +235,10 @@ The included makefile is a thin wrapper around Chezmoi commands. Here is a brief
 
 * `init` -> `chezmoi init`
 * `apply` -> applies public files, encrypted files, then hooks. In a Terminal,
-  public conflicts offer `diff`, `overwrite`, `overwrite all`, `skip`, `skip all`,
-  and `quit`. Overwrite backs up the file; quit stops before applying anything.
-  Encrypted conflicts are name-only and never prompt. If files are left unapplied,
-  hooks do not run; check `make status` before retrying.
+  public conflicts offer `[d]iff`, `[o]verwrite`, `[O]verwrite all`, `[s]kip`,
+  `[S]kip all`, and `[q]uit`. Overwrite backs up the file; quit stops before
+  applying anything. Deliberate skips are summarized and do not block hooks.
+  Unresolved conflicts block hooks; encrypted conflicts are name-only and never prompt.
 * `status` / `diff` -> changes, with unlocked secrets shown by name/status only
 * `status-secrets` -> compatibility alias for `status`
 * `verify` -> `chezmoi verify`
@@ -249,7 +249,7 @@ Run `make help` for the full list including supported variables.
 Before overwriting an existing file that Chezmoi has never recorded, apply
 backs it up to `~/.local/state/dotfiles/backup/<timestamp>/`, preserving its
 mode or symlink. Exact externals may prune obsolete directories after backing
-up unrecorded files (up to 4,096 entries and 64 MiB per subtree). Other
+up unrecorded or locally edited files (up to 4,096 entries and 64 MiB per subtree). Other
 directory removals or replacements are skipped with a message; unrelated files
 still apply.
 

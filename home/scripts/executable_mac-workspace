@@ -626,10 +626,10 @@ exists() { [[ -L $1 || -e $1 ]]; }
 safe_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
 
 safe_permissions() {
-    local path=$1 details uid mode acl
+    local path=$1 also_owner=${2:-$OWNER} details uid mode acl
     details=$(/usr/bin/stat -f '%u %Lp' "$path") || die "Cannot inspect $path."
     read -r uid mode <<< "$details"
-    if [[ $uid != "$OWNER" || ! $mode =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 022) != 0 )); then
+    if [[ $uid != "$OWNER" && $uid != "$also_owner" || ! $mode =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 022) != 0 )); then
         die "Unsafe owner or permissions: $path."
     fi
     acl=$(/bin/ls -lde "$path") || die "Cannot inspect ACLs for $path."
@@ -640,7 +640,7 @@ safe_permissions() {
 
 safe_dir() {
     [[ -d $1 && ! -L $1 ]] || die "Expected a real directory at $1."
-    safe_permissions "$1"
+    safe_permissions "$@"
 }
 
 safe_file() {
@@ -937,9 +937,18 @@ autofs_active() {
     ' <<< "$mounts"
 }
 
+# Older manual setups left this directory owned by the user. Its parent is
+# root-owned, so that user can only change entries inside it.
+home_base_check() {
+    local uid
+    exists "$HOME_BASE" || return 0
+    uid=$(/usr/bin/id -u "$user" 2>/dev/null) || uid=$OWNER
+    safe_dir "$HOME_BASE" "$uid"
+}
+
 home_link_check() {
     local path=$HOME_BASE/$user
-    if exists "$HOME_BASE"; then safe_dir "$HOME_BASE"; fi
+    home_base_check
     if exists "$path"; then
         [[ -L $path && $(/usr/bin/readlink "$path") == "$user_home" ]] ||
             die "Conflicting path /System/Volumes/Data/home/$user; not changed."
@@ -991,12 +1000,12 @@ install_home() {
     refresh_home_mount clear "$reload" ||
         die '/home autofs is still mounted (possibly busy). The override was kept; rerun setup after reboot.'
     home_link_check
-    ensure_dir "$HOME_BASE"
+    if ! exists "$HOME_BASE"; then ensure_dir "$HOME_BASE"; fi
     if exists "$HOME_BASE/$user"; then
         record "$STATE/home-link" existing "$user_home"
     else
         record "$STATE/home-link" added "$user_home"
-        /bin/ln -s "$user_home" "$HOME_BASE/$user"
+        /bin/ln -sh "$user_home" "$HOME_BASE/$user"
     fi
 }
 
@@ -1077,6 +1086,7 @@ show_synthetic() {
 home_status() {
     if ! od_scan; then
         say '/home: could not check local Open Directory records with current access.'
+        if exists "$STATE/home-user" && ! exists "$STATE/home-link"; then return 1; fi
         return 0
     fi
     if ! exists "$STATE/home-user"; then
@@ -1101,6 +1111,10 @@ home_status() {
     fi
     say '/home: local Open Directory override active.'
     if ! show_synthetic home "$HOME_TARGET"; then return 1; fi
+    if ! exists "$STATE/home-link"; then
+        say '/home: setup is incomplete; rerun setup --home.'
+        return 1
+    fi
     if exists "$ROOT/home"; then
         if ! root_link home "$HOME_TARGET" &&
             [[ ! -L $ROOT/home/$user || $(/usr/bin/readlink "$ROOT/home/$user") != "$user_home" ]]; then
@@ -1157,7 +1171,7 @@ uninstall_home() {
             safe_dir "$ROOT/System"
             safe_dir "$ROOT/System/Volumes"
             safe_dir "$DATA"
-            if exists "$HOME_BASE"; then safe_dir "$HOME_BASE"; fi
+            home_base_check
             if [[ -L $HOME_BASE/$user && $(/usr/bin/readlink "$HOME_BASE/$user") == "$record_target" ]]; then
                 /bin/rm "$HOME_BASE/$user"
             fi

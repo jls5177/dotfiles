@@ -665,6 +665,42 @@ class WorkspaceTests(unittest.TestCase):
         self.run_tool("uninstall")
         self.assertEqual(self.synth.read_bytes(), b"")
 
+    def test_home_directory_may_belong_to_the_configured_user_only(self):
+        source = TOOL.read_text()
+        base = self.home_link.parent
+        base.mkdir()
+
+        def check(user, mode=0o755, function="home_base_check"):
+            base.chmod(mode)
+            functions = "".join(
+                source[source.index(f"\n{name}() {{"):].split("\n}\n", 1)[0] + "\n}\n"
+                for name in ("say", "die", "exists", "safe_permissions", "safe_dir", "home_base_check")
+                if f"\n{name}() {{\n" in source)
+            script = ("set -euo pipefail\ndie() { echo \"$*\" >&2; exit 1; }\n"
+                      "exists() { [[ -e $1 || -L $1 ]]; }\n" + functions +
+                      f'OWNER=0 HOME_BASE=$1 user=$2\n{function} "$1"\n')
+            return subprocess.run(["/bin/bash", "-c", script, "check", base, user],
+                                  capture_output=True, text=True).returncode == 0
+
+        self.assertTrue(check(self.user))
+        self.assertFalse(check("nobody"))
+        self.assertFalse(check(self.user, 0o775))
+        self.assertFalse(check(self.user, function="safe_dir"))
+
+    def test_status_reports_home_setup_that_stopped_before_the_link(self):
+        self.install_volume()
+        self.home_link.parent.mkdir()
+        self.home_link.symlink_to(f"/Users/{self.user}")
+        self.home_link.parent.chmod(0o775)
+        self.run_tool("setup", "--home", ok=False)
+        self.assertIn("setup is incomplete", self.run_tool("status", ok=False).stdout)
+        self.home_link.parent.chmod(0o755)
+        self.run_tool("setup", "--home")
+        self.assertEqual((self.state / "home-link").read_text(), f"existing\t/Users/{self.user}\n")
+        self.run_tool()
+        self.run_tool("uninstall")
+        self.assertTrue(self.home_link.is_symlink())
+
     def test_home_partial_record_is_inert_and_busy_setup_resumes(self):
         self.install_volume()
         self.configure(interrupt_meta=True, autofs=["/System/Volumes/Data/home"])

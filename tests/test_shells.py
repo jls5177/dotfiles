@@ -319,7 +319,7 @@ fi''')
         env_file = self.base / "arch-bash-env"
         env_file.write_text('''
 type() {
-  if [[ "$1" == chezmoi || "$1" == age ]]; then return 1; fi
+  if [[ "$1" == python3 ]]; then return 1; fi
   builtin type "$@"
 }
 ''')
@@ -332,7 +332,7 @@ type() {
         utils = copy / "scripts/lib/utils.sh"
         utils.write_text(utils.read_text().replace("/etc/os-release", str(release)))
         self.run_command(["bash", copy / "scripts/install_tools.sh"])
-        self.assertEqual(log.read_text().strip(), "-S --needed --noconfirm age chezmoi")
+        self.assertEqual(log.read_text().strip(), "-S --needed --noconfirm age chezmoi python")
 
     def test_arch_manifest_edit_retriggers_onchange(self):
         self.configure(platform="linux-arch", minimal=False)

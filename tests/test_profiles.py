@@ -187,6 +187,18 @@ printf 'ssh-ed25519 PUBLIC %s\\n' "$comment" > "$2.pub"
         self.assertTrue(config.is_symlink())
         self.assertEqual(other.read_text(), "Host tool\n  Port 3456\n")
 
+    def test_ssh_include_leaves_private_directory_untouched_on_repeat(self):
+        self.wrapper("apply")
+        ssh = self.home / ".ssh"
+        config = ssh / "config"
+        # Exercise the same hook with the rest of apply present.
+        before = (ssh.stat().st_ctime_ns, config.stat().st_ctime_ns)
+        self.wrapper("apply")
+        self.assertEqual((ssh.stat().st_ctime_ns, config.stat().st_ctime_ns), before)
+        ssh.chmod(0o755)
+        self.command("python3", self.repo / "scripts/ssh_include.py", config)
+        self.assertEqual(stat.S_IMODE(ssh.stat().st_mode), 0o700)
+
     def test_macos_kex_only_when_supported(self):
         self.wrapper("apply")
         ssh = self.home / ".ssh"

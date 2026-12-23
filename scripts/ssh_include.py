@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 
@@ -17,7 +18,8 @@ def write_config(config):
     if any(path.is_symlink() for path in (config.parent, config, config.parent / "config.d")):
         raise ValueError("refusing a symlinked SSH configuration path")
     config.parent.mkdir(mode=0o700, exist_ok=True)
-    config.parent.chmod(0o700)
+    if stat.S_IMODE(config.parent.stat().st_mode) != 0o700:
+        config.parent.chmod(0o700)
     if not config.exists():
         with config.open("xb") as file:
             file.write(INCLUDE)

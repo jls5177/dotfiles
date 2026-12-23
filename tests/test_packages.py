@@ -53,7 +53,7 @@ class PackageTests(unittest.TestCase):
                     log.write_text("")
                     result = subprocess.run(["sh", script], env={**env, "PACMAN_STATUS": status},
                                             cwd=home, text=True, capture_output=True)
-                    expected = ["pacman -S --needed --noconfirm git make age chezmoi"]
+                    expected = ["pacman -S --needed --noconfirm git make age chezmoi python"]
                     if status == "0":
                         expected.append("make")
                         self.assertEqual(result.returncode, 0, result.stderr)

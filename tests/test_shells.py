@@ -36,7 +36,7 @@ class ShellTests(unittest.TestCase):
             "TMPDIR": str(self.base),
         }
         for key in ("ASK", "DOTFILES_SHELL", "DOTFILES_MINIMAL", "GITHUB_USER",
-                    "FORGIT_NO_ALIASES", "PYENV_ROOT", "CONDA_PREFIX",
+                    "FORGIT_NO_ALIASES", "PYENV_ROOT",
                     "NONINTERACTIVE", "CI", "BASH_ENV", "MAKEFLAGS", "MFLAGS",
                     "VAULT_ADDR", "VAULT_CACERT", "HOMEBREW_PREFIX"):
             self.env.pop(key, None)
@@ -407,39 +407,6 @@ fi''')
                 self.assertIn("VAULT_CACERT=/fixture/My CA.pem", env)
                 self.assertNotIn("UNRELATED_VAR=unexpected", env)
                 self.assertFalse(marker.exists())
-
-    def test_conda_hooks_find_anaconda_miniconda_or_neither(self):
-        self.stub("starship")
-        brew = self.home / "Test Brew"
-        self.env["HOMEBREW_PREFIX"] = str(brew)
-        for shell in ("zsh", "fish"):
-            self.configure(shell=shell, platform="darwin")
-            self.deploy()
-            if shell == "zsh":
-                for name in (".oh-my-zsh/oh-my-zsh.sh",
-                             ".config/zsh/plugins/zsh-autoenv/autoenv.zsh"):
-                    path = self.home / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text("")
-            for layout in (None, "anaconda3", "Caskroom/miniconda/base"):
-                with self.subTest(shell=shell, layout=layout):
-                    executable = None
-                    if layout:
-                        executable = brew / layout / "bin/conda"
-                        executable.parent.mkdir(parents=True, exist_ok=True)
-                        executable.write_text("""#!/bin/sh
-case "$1:$2" in
-  shell.zsh:hook) echo 'export DOTFILES_CONDA_READY=zsh' ;;
-  shell.fish:hook) echo 'set -gx DOTFILES_CONDA_READY fish' ;;
-  *) exit 1 ;;
-esac
-""")
-                        executable.chmod(0o755)
-                    result = self.run_command([shell, "-ic", "echo \"$DOTFILES_CONDA_READY\""])
-                    if executable:
-                        executable.unlink()
-                    self.assertEqual(result.stdout.strip(), shell if layout else "")
-                    self.assertEqual(result.stderr, "")
 
     def test_git_backup_requires_local_host(self):
         self.deploy()

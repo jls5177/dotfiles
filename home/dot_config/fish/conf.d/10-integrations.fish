@@ -11,13 +11,6 @@ end
 if command -q pyenv
     pyenv init - fish | source
 end
-if command -q dotfiles-helper
-    set -l conda_executable (dotfiles-helper env conda-path)
-    if test -n "$conda_executable"
-        set -q CONDA_AUTO_ACTIVATE; or set -q CONDA_AUTO_ACTIVATE_BASE; or set -gx CONDA_AUTO_ACTIVATE_BASE false
-        "$conda_executable" shell.fish hook | source
-    end
-end
 if command -q mise
     mise activate fish | source
 end

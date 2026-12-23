@@ -272,16 +272,7 @@ prompt_virtualenv() {
     local env_label="(${VIRTUAL_ENV:t:gs/%/%%})"
   fi
 
-  # Get the name of the Anaconda environment if one is active
-  if [[ -n $CONDA_PREFIX ]]; then
-    if [[ -n $env_label ]]; then
-      env_label+="+ $(basename $CONDA_PREFIX) "
-    else
-      local env_label=" $(basename $CONDA_PREFIX) "
-    fi
-  fi
-
-  # Draw prompt segment if a virtual/conda environment is active
+  # Draw prompt segment if a virtual environment is active
   if [[ -n $env_label ]]; then
     color=cyan
     prompt_segment $color $PRIMARY_FG

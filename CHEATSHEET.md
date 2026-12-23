@@ -25,24 +25,19 @@ identity committed at `home/key.txt.age`.
 
 ```shell
 # Add/update an encrypted secret (uses the public recipient, no passphrase)
-./scripts/chez.sh add --encrypt ~/.ssh/id_rsa_msft
+./scripts/chez.sh add --encrypt ~/.config/dotfiles/vault.env
 
-# View the decrypted contents (prompts for the passphrase)
-./scripts/chez.sh cat ~/.ssh/id_rsa_msft
+# Unlock once, view changes without secret contents, then optionally lock again
+make unlock
+make diff
+make lock
 ```
 
 ### Generating / rotating the age key
 
 ```shell
-# 1) generate a new identity (keep the printed public recipient)
-age-keygen -o /tmp/key.txt
-
-# 2) passphrase-protect the identity and commit it
-age -p -a -o home/key.txt.age /tmp/key.txt
-
-# 3) put the recipient (age1...) into home/.chezmoi.yaml.tmpl, then re-encrypt
-#    every secret with `chezmoi re-add` and remove the plaintext identity
-rm -P /tmp/key.txt
+# Run in a Terminal using age 1.3 or later, then review the working tree.
+make rekey
 ```
 
 ## Chezmoi Data

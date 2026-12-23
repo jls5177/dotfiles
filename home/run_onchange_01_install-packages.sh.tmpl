@@ -52,7 +52,7 @@ run_bundle "${HOME_ROOT}/Brewfile-Darwin-arm64"
 {{end}}
 
 # Install Amzn homebrew packages
-{{- if (and (hasKey . "email") (hasSuffix "@amazon.com" .email)) }}
+{{- if hasSuffix "@amazon.com" (includeTemplate "personal-email" .) }}
 log::always "Installing Amzn Homebrew packages"
 
 # Amzn Brewfile hash: {{ include "Brewfile-Amzn" | sha256sum }}
@@ -60,10 +60,10 @@ run_bundle "${HOME_ROOT}/Brewfile-Amzn"
 {{ end }}
 
 # Install Msft homebrew packages
-{{- if (and (hasKey . "email") (hasSuffix "@microsoft.com" .email)) }}
+{{- if get . "work" }}
 log::always "Installing Msft Homebrew packages"
 
-# Amzn Brewfile hash: {{ include "Brewfile-Msft" | sha256sum }}
+# Msft Brewfile hash: {{ include "Brewfile-Msft" | sha256sum }}
 run_bundle "${HOME_ROOT}/Brewfile-Msft"
 {{ end }}
 
@@ -80,10 +80,10 @@ run_bundle "${HOME_ROOT}/Brewfile-Ubuntu"
 run_bundle "${HOME_ROOT}/Brewfile-common"
 
 # Install Msft homebrew packages
-{{- if (and (hasKey . "email") (hasSuffix "@microsoft.com" .email)) }}
+{{- if get . "work" }}
 log::always "Installing Msft Homebrew packages"
 
-# Amzn Brewfile hash: {{ include "Brewfile-Msft" | sha256sum }}
+# Msft Brewfile hash: {{ include "Brewfile-Msft" | sha256sum }}
 run_bundle "${HOME_ROOT}/Brewfile-Msft"
 {{ end }}
 

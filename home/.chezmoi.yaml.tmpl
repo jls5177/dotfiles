@@ -1,69 +1,78 @@
-{{- /* Declare variables */ -}}
-{{- $minimal := false -}}
-
-{{- if (env "DOTFILES_MINIMAL") -}}
-{{- $minimal = true -}}
-{{- end }}
-
-{{- /* Checks if running interactively, which is not the case for GitHub Codespaces */ -}}
+{{- $state := get . "config_state" | default dict -}}
+{{- $minimal := get $state "minimal" | default false -}}
+{{- if eq (env "DOTFILES_MINIMAL") "1" -}}
+  {{- $minimal = true -}}
+{{- end -}}
 {{- $headless := not stdinIsATTY -}}
-
-{{/* declare variables as empty values to populate below */}}
-{{- $name := get . "name" | default "" -}}
-{{- $email := get . "email" | default "" -}}
-{{- $shell := env "DOTFILES_SHELL" -}}
-{{- if not $shell -}}
-{{- $shell = includeTemplate "shell" . -}}
+{{- if hasKey $state "headless" -}}
+  {{- $headless = get $state "headless" -}}
 {{- end -}}
+{{- $owner := or (eq (env "GITHUB_USER") "jls5177") (has (env "USER") (list "simoju" "simonjus")) -}}
+{{- $oldEmail := get . "email" -}}
+{{- $name := get . "name" | default (ternary "Justin Simon" "" $owner) -}}
+{{- $personal := ternary "justin@simonctl.com" "" $owner -}}
+{{- $workEmail := ternary "justin.simon@microsoft.com" "" $owner -}}
+{{- $legacyWork := hasSuffix "@microsoft.com" ($oldEmail | lower) -}}
+{{- $work := or $legacyWork (and $owner (not $oldEmail)) -}}
+{{- if $legacyWork -}}
+  {{- $workEmail = $oldEmail -}}
+{{- else -}}
+  {{- $personal = $oldEmail | default $personal -}}
+{{- end -}}
+{{- if hasKey . "work" -}}
+  {{- $work = .work -}}
+{{- end -}}
+{{- if hasKey . "email_work" -}}
+  {{- $workEmail = .email_work -}}
+{{- end -}}
+{{- if hasKey . "email_personal" -}}
+  {{- $personal = .email_personal -}}
+{{- end -}}
+{{- $workOverride := env "DOTFILES_WORK" -}}
+{{- if $workOverride -}}
+  {{- if not (has $workOverride (list "0" "1")) -}}
+    {{- fail "DOTFILES_WORK must be 1 or 0" -}}
+  {{- end -}}
+  {{- $work = eq $workOverride "1" -}}
+{{- end -}}
+{{- $shell := env "DOTFILES_SHELL" | default (get $state "shell" | default "zsh") -}}
 {{- if not (has $shell (list "zsh" "fish")) -}}
-{{- fail "DOTFILES_SHELL must be zsh or fish" -}}
+  {{- fail "DOTFILES_SHELL must be zsh or fish" -}}
 {{- end -}}
-
-// See: https://raw.githubusercontent.com/benmezger/dotfiles/150e1d16faa0a975e110ae9f10745c15be79b186/.chezmoi.yaml.tmpl
-// finish defining what is important to me and templating from EVs, Prompts, or default values
-{{- if (env "ASK") }}
+{{- if eq (env "ASK") "1" -}}
   {{- $shell = promptChoice "interactive shell" (list "zsh" "fish") $shell -}}
-  {{- $minimal = promptBool "minimal (skip Brew bundle)" -}}
-
+  {{- $minimal = promptBool "minimal (skip Brew bundle)" $minimal -}}
   {{- $name = promptString "full name" $name -}}
-  {{- $email = promptString "email" $email -}}
-{{/* Add defaults for when ASK is not provided */}}
-{{- else if (or (eq (env "GITHUB_USER") "jls5177") (has (env "USER") (list "simoju" "simonjus"))) -}}
-  {{- $name = get . "name" | default "Justin Simon" -}}
-  {{- $email = get . "email" | default "jls5177@gmail.com" -}}
+  {{- $personal = promptString "personal email" $personal -}}
+  {{- if not $workOverride -}}
+    {{- $work = promptBool "enable work profile" $work -}}
+  {{- end -}}
+  {{- if $work -}}
+    {{- $workEmail = promptString "work email" $workEmail -}}
+  {{- end -}}
 {{- end -}}
-
-{{- if not $headless -}}
-{{-   writeToStdout "💡 Tip: you can re-enter your name and email with `chezmoi init --data=false`.\n" -}}
-{{- end -}}
-
-{{- $osversion := .chezmoi.os -}}
-{{- if hasKey .chezmoi.osRelease "versionID" -}}
-{{-   $osversion = printf "%s" .chezmoi.osRelease.versionID -}}
-{{- end -}}
-
 {{- $osid := .chezmoi.os -}}
 {{- if hasKey .chezmoi.osRelease "id" -}}
-{{-   $osid = printf "%s-%s" .chezmoi.os .chezmoi.osRelease.id -}}
+  {{- $osid = printf "%s-%s" .chezmoi.os .chezmoi.osRelease.id -}}
 {{- end -}}
-
-sourceDir: "{{ .chezmoi.sourceDir }}"
-
-{{/* Secrets are encrypted in-repo with age, unlocked by a passphrase-protected
-     identity (home/key.txt.age). Requires the `age` binary (installed by the
-     bootstrap). The recipient (public key) is safe to commit. */}}
-encryption: "age"
+sourceDir: {{ .chezmoi.sourceDir | quote }}
+encryption: age
+useBuiltinAge: false
+diff:
+  exclude: [encrypted]
 age:
-  command: "age"
-  identity: "{{ .chezmoi.sourceDir }}/key.txt.age"
-  recipient: "age1vqfhhvafqhc2xucsu9s8w4nwj0x8v08jh0wufq0qs3r35dafupxs8ez66x"
-
+  command: {{ clean (joinPath .chezmoi.sourceDir ".." "scripts" "age-noninteractive.sh") | quote }}
+  identity: {{ joinPath .chezmoi.homeDir ".config" "chezmoi" "age-identity.txt" | quote }}
+  recipientsFile: {{ joinPath .chezmoi.sourceDir "age-recipients.txt" | quote }}
 data:
+  schema_version: 2
   config_state:
     shell: {{ $shell | quote }}
     headless: {{ $headless }}
     minimal: {{ $minimal }}
-  name: {{ $name }}
-  email: {{ $email }}
+  name: {{ $name | quote }}
+  work: {{ $work }}
+  email_work: {{ $workEmail | quote }}
+  email_personal: {{ $personal | quote }}
   osid: {{ $osid | quote }}
-  osversion: {{ $osversion | quote }}
+  osversion: {{ get .chezmoi.osRelease "versionID" | default .chezmoi.os | quote }}

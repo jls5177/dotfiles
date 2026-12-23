@@ -1,5 +1,6 @@
 # general files within home directory to ignore
 key.txt.age
+age-recipients.txt
 Brewfile
 Brewfile-Amzn
 Brewfile-common
@@ -14,8 +15,9 @@ Brewfile-Ubuntu
 .config/fish
 {{- end }}
 
+{{- $email := includeTemplate "personal-email" . -}}
 {{/* Deploy Amazon specific configs if email matches domain */}}
-{{- if not (and (hasKey . "email") (hasSuffix "@amazon.com" .email)) }}
+{{- if not (hasSuffix "@amazon.com" $email) }}
 .config/zsh/brazil.zshrc
 .config/zsh/sam_toolkit.zshrc
 .config/zsh/midway.zshrc
@@ -30,8 +32,9 @@ scripts/list-persistent-configs
 scripts/get-persistent-configs
 {{- end }}
 
-{{/* Deploy Microsoft specific configs if email matches domain */}}
-{{- if not (and (hasKey . "email") (hasSuffix "@microsoft.com" .email)) }}
+{{- if not (get . "work") }}
+.gitconfig.work
+scripts/git-credential-azdo-lab
 .config/zsh/bitbake.zshrc
 .config/zsh/rack_manager.zshrc
 .config/zsh/cde.zshrc
@@ -40,6 +43,20 @@ scripts/get-persistent-configs
 .config/shell/azure_devops.bash
 .config/shell/rack_manager.bash
 .config/fish/conf.d/40-microsoft.fish
+{{- end }}
+
+{{- if ne (includeTemplate "ssh-ready" .) "true" }}
+.ssh/config
+{{- end }}
+{{- $ssh := lstat (joinPath .chezmoi.destDir ".ssh") }}
+{{- if and $ssh (ne $ssh.type "dir") }}
+.ssh
+.ssh/**
+{{- end }}
+{{- $includes := lstat (joinPath .chezmoi.destDir ".ssh" "config.d") }}
+{{- if and $includes (ne $includes.type "dir") }}
+.ssh/config.d
+.ssh/config.d/**
 {{- end }}
 
 {{- if (and (ne .chezmoi.os "darwin") (ne .chezmoi.os "linux")) }}
@@ -64,7 +81,7 @@ scripts/midway-authenticate
 scripts/vpn-onetouch
 {{- end }}
 
-{{- if not (and (eq .chezmoi.os "darwin") (hasKey . "email") (hasSuffix "@amazon.com" .email)) }}
+{{- if not (and (eq .chezmoi.os "darwin") (hasSuffix "@amazon.com" $email)) }}
 .config/fish/conf.d/41-midway.fish
 {{- end }}
 

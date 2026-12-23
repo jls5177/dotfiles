@@ -1,4 +1,4 @@
-LOGFILE=/tmp/dotfiles.log
+LOGFILE?=$(HOME)/.local/state/dotfiles/install.log
 
 ifneq ($(strip $(DOTFILES_SHELL)),)
 ifneq ($(DOTFILES_SHELL),zsh)
@@ -27,11 +27,18 @@ help:
 	@echo ""
 	@echo "Goals:"
 	@echo "  apply        Apply the chezmoi state to \$$HOME (default goal)"
-	@echo "  status       Show pending changes (secrets & externals excluded, no passphrase)"
-	@echo "  status-secrets Show pending changes including encrypted secrets (one passphrase)"
+	@echo "  status       Show pending changes (unlocked secrets by name only)"
+	@echo "  diff         Show pending diffs (unlocked secrets by name only)"
+	@echo "  cat          Show target contents: make cat TARGET=.zshrc"
 	@echo "  verify       Verify the destination matches the chezmoi state"
 	@echo "  init         Initialize the chezmoi state/config"
 	@echo "  reinit       Re-run initialization, recreating the config"
+	@echo "  unlock       Unlock and apply secrets (age passphrase once)"
+	@echo "  lock         Remove the cached age identity"
+	@echo "  rekey        Rotate to PQ age (optional REKEY_FILES='.path ...')"
+	@echo "  ssh-migrate  Preview SSH migration (SSH_MIGRATE_ARGS=--apply to write)"
+	@echo "  ssh-keys     Generate missing per-machine SSH keys"
+	@echo "  work-auth    Test and enable Azure DevOps credentials"
 	@echo "  install-tools  Install required tools (homebrew, chezmoi, age)"
 	@echo "  test         Validate isolated shell deployment and helper behavior"
 	@echo "  help         Show this help"
@@ -40,25 +47,23 @@ help:
 	@echo "  ASK=1        Prompt for all config values during (re)init"
 	@echo "  DOTFILES_SHELL=zsh|fish  Select shell during (re)init (default: zsh)"
 	@echo "  DOTFILES_MINIMAL=1  Skip optional Homebrew bundles during initialization"
-	@echo "  DRYRUN=true  Print chezmoi commands instead of running them"
-	@echo "  VERBOSE=1|2  Enable chezmoi --debug (1) and --verbose (2) output"
+	@echo "  DOTFILES_WORK=1|0  Enable or disable the work profile during (re)init"
+	@echo "  DRYRUN=true  Preview wrapper operations without changing files"
+	@echo "  VERBOSE=1|2  Enable installer logs (chezmoi debug/verbose is disabled)"
 	@echo "  CFG_FILE=... Override the chezmoi config path"
-	@echo ""
-	@echo "Notes:"
-	@echo "  Secrets are age-encrypted. 'status' skips them so it never prompts;"
-	@echo "  'apply'/'status-secrets' unlock the key once (a single passphrase prompt)."
-	@echo "  The 'age' binary is required (installed by install-tools)."
 
 ## Allows the caller to move the destination folder (mostly for testing)
 # export DST_DIR?=$(HOME)/test_home
 
 export CFG_FILE?=$(HOME)/.config/chezmoi/jls5177-default/chezmoi.yaml
+export TARGET
 
 export DRYRUN?=false
 
 .PHONY: install-tools
 install-tools:
 	@$(LOG_STATUS) "Installing required tools.."
+	@mkdir -p "$(dir $(LOGFILE))"
 	@bash -o pipefail -c 'bash ./scripts/install_tools.sh 2>&1 | tee -a "$$1"' -- "$(LOGFILE)"
 
 .PHONY: start-deps
@@ -66,10 +71,14 @@ start-deps:
 	@$(LOG_STATUS) "Ensuring dependencies.."
 
 .PHONY: ensure-deps
+ifneq ($(DRYRUN),true)
 ensure-deps: | start-deps install-tools
+endif
 
 .PHONY: test
 test:
+	@python3 tests/test_secrets.py
+	@python3 tests/test_profiles.py
 	@python3 tests/test_shells.py
 	@python3 tests/test_mac_workspace.py
 
@@ -79,38 +88,50 @@ init: | ensure-deps
 	@$(SCRIPTS_DIR)/chez.sh init
 
 .PHONY: reinit
-reinit: export REINIT=true
 reinit: | ensure-deps
 	@$(LOG_STATUS) "reinitializing Chezmoi state"
 	@$(SCRIPTS_DIR)/chez.sh init
 
-# The BOLTDB file should exist if the repo was initialized
-# This target will skip initialization of the file is present
-BOLTDB_FILE := $(dir $(CFG_FILE))chezmoistate.boltdb
-$(BOLTDB_FILE):
-	@$(LOG_STATUS) "Initializing chezmoi.."
-	@$(SCRIPTS_DIR)/chez.sh init
-
 .PHONY: apply
-apply: | ensure-deps $(BOLTDB_FILE)
+apply: | ensure-deps
 	@$(LOG_STATUS) "Applying chezmoi.."
 	@$(SCRIPTS_DIR)/chez.sh apply
 
 .PHONY: status
-status: | ensure-deps $(BOLTDB_FILE)
+status:
 	@$(LOG_STATUS) "fetching Chezmoi status"
-	@$(SCRIPTS_DIR)/chez.sh status --exclude encrypted,externals
-
-.PHONY: status-secrets
-status-secrets: export CHEZ_DECRYPT=1
-status-secrets: | ensure-deps $(BOLTDB_FILE)
-	@$(LOG_STATUS) "fetching Chezmoi status (including encrypted secrets)"
 	@$(SCRIPTS_DIR)/chez.sh status --exclude externals
 
+.PHONY: status-secrets
+status-secrets: status
+
+.PHONY: diff cat unlock lock rekey ssh-migrate ssh-keys work-auth
+diff:
+	@$(SCRIPTS_DIR)/chez.sh diff --exclude externals
+
+cat:
+	@test -n "$$TARGET" || { echo 'Usage: make cat TARGET=.zshrc' >&2; exit 1; }
+	@$(SCRIPTS_DIR)/chez.sh cat "$$TARGET"
+
+unlock lock:
+	@bash "$(SCRIPTS_DIR)/secrets.sh" "$@"
+
+rekey:
+	@bash "$(SCRIPTS_DIR)/secrets.sh" rekey $(REKEY_FILES)
+
+ssh-migrate:
+	@python3 "$(SCRIPTS_DIR)/ssh_migrate.py" $(SSH_MIGRATE_ARGS)
+
+ssh-keys:
+	@bash "$(SCRIPTS_DIR)/ssh-keys.sh"
+
+work-auth:
+	@bash "$(SCRIPTS_DIR)/work-auth.sh"
+
 .PHONY: verify
-verify: | ensure-deps $(BOLTDB_FILE)
+verify:
 	@$(LOG_STATUS) "verifying Chezmoi state"
-	@$(SCRIPTS_DIR)/chez.sh verify --exclude encrypted,externals
+	@$(SCRIPTS_DIR)/chez.sh verify --exclude externals
 
 .PHONY: post-chezmoi
 post-chezmoi:

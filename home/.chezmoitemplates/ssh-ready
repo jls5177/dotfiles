@@ -1,0 +1,11 @@
+{{- $path := joinPath .chezmoi.destDir ".ssh" "config" -}}
+{{- $dir := lstat (dir $path) -}}
+{{- $config := lstat $path -}}
+{{- if or (not $dir) (eq $dir.type "dir") -}}
+  {{- if not $config -}}true
+  {{- else if and (eq $config.type "file") (le $config.size 512) -}}
+    {{- $base := includeTemplate "ssh-base" . -}}
+    {{- $contents := include $path -}}
+    {{- if or (eq $contents $base) (eq $contents (printf "%s    KexAlgorithms ^mlkem768x25519-sha256,sntrup761x25519-sha512\n" $base)) -}}true{{- end -}}
+  {{- end -}}
+{{- end -}}

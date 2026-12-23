@@ -1,0 +1,4 @@
+Include ~/.ssh/config.d/*.conf
+
+Host *
+    # Host-specific settings in config.d take precedence.

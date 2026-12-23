@@ -5,8 +5,8 @@
 # package manager, clones the repo, and hands off to `make`. This breaks the
 # chicken-and-egg problem where none of make/age/chezmoi exist yet.
 #
-# Run it so that the terminal stays attached (needed for the config prompts and
-# the age passphrase) -- use command substitution, NOT a pipe:
+# Keep the terminal attached for optional configuration and administrator
+# prompts. Bootstrap never asks for an age passphrase; run make unlock later.
 #
 #   sh -c "$(curl -fsSL https://raw.githubusercontent.com/jls5177/dotfiles/chezmoi/bootstrap.sh)"
 #
@@ -14,7 +14,8 @@
 #   DOTFILES_REPO   git URL to clone       (default: https://github.com/jls5177/dotfiles.git)
 #   DOTFILES_DIR    checkout location      (default: $HOME/jls5177-dotfiles)
 #   DOTFILES_REF    branch/tag to checkout (default: repo default)
-#   ASK=1           prompt for name/email during chezmoi init
+#   ASK=1           prompt for identity and profile choices during chezmoi init
+#   DOTFILES_WORK   1 or 0; override the work profile during chezmoi init
 #   DOTFILES_SHELL  zsh (default) or fish; saved during chezmoi init
 
 set -eu
@@ -149,7 +150,7 @@ prereqs_arch() {
 }
 
 main() {
-  os="$(detect_os)"
+  os="$(detect_os /etc/os-release)"
   info "Detected OS: $os"
   case "$os" in
     macos)  prereqs_macos ;;

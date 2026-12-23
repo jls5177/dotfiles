@@ -7,13 +7,10 @@ This repository hosts my personal set of [dotfiles](https://dotfiles.github.io/)
 ## Architecture
 
 This package deploys a single Chezmoi state from the `home/` directory
-(`.chezmoiroot = home`). Secrets (SSH keys, rclone credentials) live **in the
-repo**, encrypted with [age](https://age-encryption.org). Encryption uses a
-passphrase-protected age identity that is committed to the repo at
-`home/key.txt.age`: the public recipient (safe to share) is stored in the
-Chezmoi config, while the private identity can only be unlocked with a
-passphrase you enter at apply time. This keeps everything in one repo with no
-external secret vault, while never exposing plaintext secrets.
+(`.chezmoiroot = home`). Managed secrets such as rclone credentials are encrypted
+with [age](https://age-encryption.org). The passphrase-protected private identity
+is in `home/key.txt.age`; the public recipient is in `home/age-recipients.txt`.
+SSH login keys are local to each machine and no longer managed by this repo.
 
 > Earlier versions used a second "secrets" Chezmoi state backed by LastPass.
 > That has been removed in favour of in-repo age encryption.
@@ -35,9 +32,10 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/jls5177/dotfiles/chezmoi/b
 ```
 
 > Use the command-substitution form above (not `curl … | sh`) so your terminal
-> stays attached — chezmoi's prompts and the age passphrase need a TTY.
+> stays attached for administrator and optional configuration prompts. A fresh
+> bootstrap does not ask for an age passphrase.
 
-Bootstrap honours a few environment variables: `ASK=1` (prompt for name/email),
+Bootstrap honours a few environment variables: `ASK=1` (prompt for profile settings),
 `DOTFILES_MINIMAL=1` (skip the Homebrew bundle), `DOTFILES_DIR` (checkout path),
 and `DOTFILES_REF` (branch/tag). Example: `ASK=1 sh -c "$(curl -fsSL …bootstrap.sh)"`.
 
@@ -45,12 +43,9 @@ Set `DOTFILES_SHELL=fish` on that command to select Fish. The default is Zsh.
 
 ### Prerequisites
 
-* [`age`](https://age-encryption.org) is required to unlock the encrypted
-  identity (`home/key.txt.age`). `bootstrap.sh` installs it; otherwise install it
-  from your package manager (`brew install age`, `apt install age`, `pacman -S age`).
-* You will be prompted for the age passphrase whenever Chezmoi needs to decrypt
-  a managed secret (`apply`, `status-secrets`). Only the repo owner knows this
-  passphrase; without it the encrypted files cannot be read.
+* [`age`](https://age-encryption.org) 1.3 or later is required for `make unlock`
+  and `make rekey`. Older distributions may require a newer official release or
+  Homebrew package. Locked installs do not need the passphrase.
 
 The following environment variables can be set to configure Chezmoi behavior:
 
@@ -86,7 +81,7 @@ DOTFILES_SHELL=fish ASK=1 make reinit
 `DOTFILES_SHELL` accepts only `zsh` or `fish`. It is an initialization input,
 not an apply-time override: reinitialize before changing an existing selection.
 `ASK=1` also offers a shell choice. Reinitializing without a new shell choice
-preserves the saved shell, including through the Make wrapper's `--data=false`.
+preserves the saved shell, along with the other saved settings.
 
 Switching does **not** delete inactive-shell files or uninstall packages. It
 stops updating those files and downloading their plugins until you switch back.
@@ -108,8 +103,8 @@ Minimal mode skips optional Homebrew bundles on **both macOS and Linux**; the
 existing native Ubuntu package list is not changed by this option.
 
 Nonminimal macOS and Linux installs run `Brewfile-common`. macOS also uses its
-desktop/architecture bundles; only Ubuntu uses `Brewfile-Ubuntu`. Existing
-email-based company profiles are retained: the Microsoft CLI profile is usable
+desktop/architecture bundles; only Ubuntu uses `Brewfile-Ubuntu`. Amazon
+settings still use the personal email's domain. The work CLI profile is usable
 on Linux, its Edge cask is macOS-only, and the Amazon package bundle remains
 macOS-only.
 
@@ -135,7 +130,7 @@ make install-tools
 ```
 
 An installer or logging failure stops Make before initialization/apply proceeds.
-Installer stdout and stderr are saved in `/tmp/dotfiles.log`.
+Installer stdout and stderr are saved in `~/.local/state/dotfiles/install.log`.
 
 Optional bundles use Chezmoi `run_onchange`: relevant manifest edits, profile
 changes, and minimal-mode changes trigger installation; unchanged applies do
@@ -158,7 +153,7 @@ options, use `ASK=1 make reinit` followed by `make apply`.
 | NVM | Fish uses fnm instead. Install the required Node versions with fnm and preserve project `.nvmrc`/`.node-version` files; `nvm.sh` is not sourced |
 | Git aliases, forgit, Kitty shortcuts, extract, wd | Fish aliases/functions; forgit aliases such as `ga`/`gd` retain precedence over plain Git aliases |
 | Last working directory | Restored when an interactive Fish starts in `$HOME`; state is stored under `$XDG_STATE_HOME/dotfiles` (default `~/.local/state/dotfiles`) |
-| Microsoft BitBake/RM/ADO and Amazon Brazil/SAM/Odin/Midway helpers | Retain email/OS filtering; shell-changing behavior uses Fish functions, command-only forgit/RM/ADO logic uses explicit Bash runners |
+| Microsoft BitBake/RM/ADO and Amazon Brazil/SAM/Odin/Midway helpers | Work profile or Amazon email, plus OS filtering; shell-changing behavior uses Fish functions, command-only forgit/RM/ADO logic uses explicit Bash runners |
 
 Fish cannot source Zsh plugins or Bash startup scripts. Optional Fish hooks
 run only for interactive sessions. Export tool overrides for command-only
@@ -169,7 +164,7 @@ replicated. Git-extras and Homebrew commands remain ordinary executables.
 
 The legacy `ado-generate-pat` and `ado-push-pat` commands have been removed.
 `ado-push`, `ado-pull`, and `ado-fetch` remain and use Git's configured credential
-helper; this change adds no authentication or token-generation workflow.
+helper; see `make work-auth` below.
 Credentials must remain outside the repository.
 
 Some company helpers require tools not included here. In particular, CDD's
@@ -197,10 +192,10 @@ You can run `fish` explicitly to try it without changing your login shell.
 
 ### Validation
 
-With `chezmoi`, `fish`, `zsh`, and Python 3 installed, run `make test` (or
+With `chezmoi`, `age` 1.3+, Git, OpenSSH, `fish`, `zsh`, and Python 3 installed, run `make test` (or
 `CHEZMOI=/path/to/chezmoi make test`). The tests use temporary homes/configuration
 and fake company commands: they do not install packages, download externals,
-decrypt secrets, or change account settings. The matrix renders macOS/Ubuntu/Arch
+decrypt real secrets, or change account settings. The matrix renders macOS/Ubuntu/Arch
 and CachyOS targets, and covers fake sudo/installer failures and terminal handling.
 ShellCheck and manifest-only Ruby checks run when their interpreters are available
 (override with `SHELLCHECK=...` and `RUBY=...`). Actual interactive validation on
@@ -208,10 +203,12 @@ each OS remains necessary before claiming live platform/service compatibility.
 
 ### Rerunning Initialization
 
-Run the following command to re-run the initialization process. Which basically deleted the configuration and recreates it. Reprompting you for your details.
+Reinitialize to change saved profile choices. Existing pre-profile configs
+migrate on the first wrapper command, without prompts, with a private
+`.pre-v2.*` backup next to the config.
 
 ```shell
-cd ~/jls5177-dotfiles && git pull -r && ASK=1 make reinit
+ASK=1 make reinit
 ```
 
 ### Make Goals
@@ -219,9 +216,9 @@ cd ~/jls5177-dotfiles && git pull -r && ASK=1 make reinit
 The included makefile is a thin wrapper around Chezmoi commands. Here is a brief breakdown of each supported goal:
 
 * `init` -> `chezmoi init`
-* `apply` -> `chezmoi apply` (unlocks the age key once, single passphrase prompt)
-* `status` -> `chezmoi status` (excludes encrypted secrets, so it never prompts)
-* `status-secrets` -> like `status` but includes encrypted secrets (one prompt)
+* `apply` -> `chezmoi apply` (skips secrets while locked)
+* `status` / `diff` -> changes, with unlocked secrets shown by name/status only
+* `status-secrets` -> compatibility alias for `status`
 * `verify` -> `chezmoi verify`
 * `help` -> list the available goals and variables
 
@@ -229,7 +226,8 @@ Run `make help` for the full list including supported variables.
 
 ### Helper Scripts
 
-* `scripts/chez.sh`: Simple wrapper around Chezmoi that allows you to run any Chezmoi command (useful for debugging/advanced usecases)
+* `scripts/chez.sh`: Wrapper for `init`, `apply`, `diff`, `status`, `verify`,
+  `managed`, `cat`, and `add`. Use raw Chezmoi for other commands.
 
 ### macOS workspace
 
@@ -286,24 +284,71 @@ may prompt for access afterwards.
 
 ### Managing secrets
 
-Secrets are encrypted with age against the recipient stored in the Chezmoi
-config. Adding or updating a secret only needs the public recipient (no
-passphrase); reading or applying it requires the passphrase.
-
-To avoid a passphrase prompt for every encrypted file, the wrapper decrypts the
-passphrase-protected identity **once** into an ephemeral plaintext key and points
-Chezmoi at it for that run (the temp key is shredded on exit). So `apply` and
-`status-secrets` prompt a single time, while `status` skips secrets entirely and
-never prompts.
+`make unlock` verifies and caches the identity in
+`~/.config/chezmoi/age-identity.txt` (0600), then applies skipped files and
+hooks. It asks for the age passphrase once per machine or key rotation.
+`make lock` removes the cached key, not any secrets already deployed. Keep the
+machine and its backups protected. Raw `chezmoi` using the generated config
+(`--config ~/.config/chezmoi/jls5177-default/chezmoi.yaml`) fails rather than
+prompting when an encrypted file needs a missing identity.
+Raw `chezmoi diff` excludes encrypted files by default; do not override its
+exclusions. Use `make diff` to see encrypted changes by name.
 
 ```shell
 # add/update an encrypted secret
-./scripts/chez.sh add --encrypt ~/.ssh/id_rsa_msft
+./scripts/chez.sh add --encrypt ~/.config/dotfiles/vault.env
 
-# inspect the decrypted contents (prompts for the passphrase once)
-./scripts/chez.sh cat ~/.ssh/id_rsa_msft
+# explicitly print target contents (including plaintext if unlocked)
+make cat TARGET=.config/dotfiles/vault.env
 ```
 
-The passphrase-protected identity lives at `home/key.txt.age`. To rotate it,
-generate a new key, re-encrypt every secret against the new recipient, update
-`home/.chezmoi.yaml.tmpl`, and re-commit `home/key.txt.age`.
+Run `make rekey` in a Terminal to rotate to an age post-quantum identity. It
+asks for a new passphrase, verifies every replacement before publishing, and
+updates the local cache. It normally reads the current encrypted sources; if
+the old identity is unavailable it uses the deployed files instead. Select
+specific replacements from deployed files with
+`make rekey REKEY_FILES='.config/rclone/rclone.conf'`; for whitespace in paths,
+pass quoted paths directly to `bash scripts/secrets.sh rekey`. Do not run
+concurrent apply, Git operations, or file edits during rotation. Review and
+commit the new ciphertexts, recipients file, and key bundle together. Rotating
+age does not revoke credentials or remove the old ciphertext from Git history.
+If a power failure or forced kill interrupts rotation, verify the source and
+cache before using them again. An ignored `home/.rekey.*` directory may still
+contain private staging files; do not publish it.
+
+For future secret-dependent templates and scripts, use
+`eq (includeTemplate "unlocked" .) "true"` as a render-time guard. For
+`run_onchange`, put the guarded body inside the template condition; unlocking
+then changes its hash and runs the body.
+
+### SSH
+
+On a fresh machine, `make apply` installs a private `~/.ssh/config` including
+`~/.ssh/config.d/*.conf` before general defaults. For an existing config, run
+`make ssh-migrate` to preview, then `make ssh-migrate SSH_MIGRATE_ARGS=--apply`
+and `make apply`. Migration keeps a private backup and moves legacy content to
+`config.d/local.conf`, with tool-managed blocks included at their original
+positions. Ambiguous block boundaries are refused rather than reordered.
+Keep private work entries in `config.d/local.conf`; an encrypted
+`config.d/home-lab.conf` can be deployed separately. If a tool still appends to
+the main config, apply leaves it untouched. Move those entries into `config.d`
+and restore the managed main file before resuming updates.
+
+Run `make ssh-keys` in a Terminal. It never replaces existing keys and creates
+Ed25519 and, on supported OpenSSH versions, an ML-DSA/Ed25519 hybrid key. Empty
+passphrases are accepted by `ssh-keygen`. Register only the Ed25519 public key
+with GitHub/GitLab. Test replacement login before retiring old shared keys.
+
+### Profiles and Azure DevOps authentication
+
+Set `DOTFILES_WORK=1` or `0` on first setup or `make reinit`. `ASK=1` prompts
+for name, personal email, and work settings. Git uses personal email by
+default, work email if any remote matches Azure DevOps, and respects a
+per-repository `user.email`. GitHub and Gist use `gh` when available.
+
+Unlock first, then provide a private `~/.config/dotfiles/vault.env` and CA
+file (see `vault.env.example`). `make work-auth` checks the CA, mise and the
+helper, checks an existing Vault login, and requests a test credential without
+printing it. It does not log in for you. Run `make apply` after success to enable
+the helper; without the marker Git uses its default helpers. Remove
+`~/.config/dotfiles/work-auth.ready` and apply to disable the integration.

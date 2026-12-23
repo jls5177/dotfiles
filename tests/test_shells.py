@@ -16,7 +16,7 @@ CHEZMOI = os.environ.get("CHEZMOI", "chezmoi")
 
 class ShellTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="dotfiles-test-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="dotfiles-test-", dir=ROOT)
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.home = self.base / "home"
@@ -56,7 +56,9 @@ class ShellTests(unittest.TestCase):
     def configure(self, shell="fish", platform="linux-ubuntu",
                   email="test@example.org", minimal=True):
         self.data = {
-            "name": "Test User", "email": email, "osid": platform,
+            "name": "Test User", "schema_version": 2, "email_personal": email,
+            "work": email.endswith("@microsoft.com"), "email_work": "work@example.org",
+            "osid": platform,
             "osversion": "test", "config_state": {"minimal": minimal},
         }
         if shell is not None:
@@ -222,8 +224,8 @@ util::linux_distro() {{ printf '%s\\n' "{family}"; }}
         result = self.chez(
             "execute-template", "--init",
             "--promptChoice", "interactive shell=fish",
-            "--promptBool", "minimal (skip Brew bundle)=true",
-            "--promptString", "full name=Test User,email=test@example.org",
+            "--promptBool", "minimal (skip Brew bundle)=true,enable work profile=false",
+            "--promptString", "full name=Test User,personal email=test@example.org",
             "--file", ROOT / "home/.chezmoi.yaml.tmpl",
         )
         self.assertIn('shell: "fish"', result.stdout)

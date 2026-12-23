@@ -1,30 +1,35 @@
 [user]
 	name = {{ .name | quote }}
-	email = {{ .email | quote }}
+	email = {{ includeTemplate "personal-email" . | quote }}
 
-{{   if and (eq .chezmoi.os "linux") (.chezmoi.kernel.osrelease | lower | contains "microsoft") }}
+{{- if get . "work" }}
+{{- range list "https://dev.azure.com/**" "https://*@dev.azure.com/**" "https://*.visualstudio.com/**" "git@ssh.dev.azure.com:v3/**" "*@vs-ssh.visualstudio.com:v3/**" }}
+[includeIf "hasconfig:remote.*.url:{{ . }}"]
+	path = ~/.gitconfig.work
+{{- end }}
+{{- end }}
+
+{{- if and (eq .chezmoi.os "linux") (.chezmoi.kernel.osrelease | lower | contains "microsoft") }}
 [credential]
 	helper = /mnt/c/Users/justinsimon/scoop/shims/git-credential-manager.exe
 {{- else if eq .osid "linux-ubuntu" }}
 [credential]
 	credentialStore = plaintext
-{{   end }}
+{{- end }}
 
-{{- if (and (hasKey . "email") (hasSuffix "@microsoft.com" .email)) }}
-[credential "https://rackmanager.visualstudio.com"]
+{{- range list "github.com" "gist.github.com" }}
+[credential "https://{{ . }}"]
+	helper = "!f() { if command -v gh >/dev/null 2>&1; then gh auth git-credential \"$@\"; fi; }; f"
+{{- end }}
+
+{{- $ready := lstat (joinPath .chezmoi.destDir ".config" "dotfiles" "work-auth.ready") }}
+{{- if and (get . "work") $ready (eq $ready.type "file") }}
+{{- range list "rackmanager.visualstudio.com" "azurecsi.visualstudio.com" "msazure.visualstudio.com" "microsoft.visualstudio.com" "dev.azure.com" }}
+[credential "https://{{ . }}"]
 	helper =
-	helper = azdo
-[credential "https://azurecsi.visualstudio.com"]
-	helper =
-	helper = azdo
-[credential "https://msazure.visualstudio.com"]
-	helper =
-	helper = azdo
-[credential "https://microsoft.visualstudio.com"]
-	helper =
-	helper = azdo
-[credential "https://dev.azure.com"]
-	helper =
-	helper = azdo
+	helper = "!\"$HOME/scripts/git-credential-azdo-lab\""
+{{- if eq . "dev.azure.com" }}
 	useHttpPath = true
+{{- end }}
+{{- end }}
 {{- end }}

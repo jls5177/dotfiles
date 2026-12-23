@@ -9,7 +9,7 @@ if not contains -- "$HOME/perl5" $PERL_LOCAL_LIB_ROOT
 end
 set -gx PERL_MB_OPT "--install_base \"$HOME/perl5\""
 set -gx PERL_MM_OPT "INSTALL_BASE=$HOME/perl5"
-{{ if and (eq .email "simoju@amazon.com") (eq .chezmoi.os "linux") }}
+{{ if and (eq (includeTemplate "personal-email" .) "simoju@amazon.com") (eq .chezmoi.os "linux") }}
 set -gx JAVA_HOME /apollo/env/JavaSE8/jdk1.8
 fish_add_path --path "$JAVA_HOME/bin" /apollo/env/Simoju-Dev-Tools/bin
 {{ end }}

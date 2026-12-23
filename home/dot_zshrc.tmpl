@@ -56,13 +56,14 @@ plugins=(
 {{- end }}
 )
 
+{{- $email := includeTemplate "personal-email" . }}
 fpath=(
   ~/.zsh/completions
-{{- if (and (eq .email "simoju@amazon.com") (eq .chezmoi.os "linux")) }}
+{{- if (and (eq $email "simoju@amazon.com") (eq .chezmoi.os "linux")) }}
   /apollo/env/envImprovement/var/zsh/functions/5.7.1
 {{- end }}
 {{- if eq .chezmoi.os "darwin" }}
-  {{- if eq .email "simoju@amazon.com" }}
+  {{- if eq $email "simoju@amazon.com" }}
   ~/code/AmazonZshFunctions/zsh/functions/5.7.1
   {{- end }}
   $(brew --prefix)/share/zsh/site-functions
@@ -79,7 +80,7 @@ source $ZSH/oh-my-zsh.sh
 # Preferred editor for local and remote sessions
 export EDITOR='vim'
 
-{{ if eq .email "simoju@amazon.com" }}
+{{ if eq $email "simoju@amazon.com" }}
 # add Toolbox bin to the path
 export PATH=$HOME/.toolbox/bin:$PATH
 {{ end }}
@@ -92,7 +93,7 @@ done
 
 export JAVA_TOOLS_OPTIONS="-Dlog4j2.formatMsgNoLookups=true"
 
-{{- if (and (eq .email "simoju@amazon.com") (eq .chezmoi.os "linux")) }}
+{{- if (and (eq $email "simoju@amazon.com") (eq .chezmoi.os "linux")) }}
 # Java 8 JDK
 export JAVA_HOME=/apollo/env/JavaSE8/jdk1.8
 export PATH=$JAVA_HOME/bin:$PATH

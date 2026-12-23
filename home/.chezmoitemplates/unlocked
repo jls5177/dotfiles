@@ -1,0 +1,2 @@
+{{- $identity := lstat (joinPath .chezmoi.homeDir ".config" "chezmoi" "age-identity.txt") -}}
+{{- if and $identity (eq $identity.type "file") -}}true{{- end -}}

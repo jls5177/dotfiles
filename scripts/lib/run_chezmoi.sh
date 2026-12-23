@@ -1,129 +1,166 @@
 #!/usr/bin/env bash
-
-# enable unofficial bash strict mode
 set -euo pipefail
-IFS=$'\n\t'
 
-# source the init script
-SRC_ROOT=$(cd "$(dirname "${BASH_SOURCE}")"/../.. && pwd -P)
-SCRIPTS_ROOT=$(cd "$(dirname "${BASH_SOURCE}")"/.. && pwd -P)
-source "${SCRIPTS_ROOT}/lib/init.sh"
-source "${SCRIPTS_ROOT}/lib/age_unlock.sh"
+# shellcheck source=scripts/lib/age_cache.sh
+source "${SCRIPTS_ROOT}/lib/age_cache.sh"
 
-# Linux on Go likes to install into the local directory
-export PATH="$HOME/bin:$SRC_ROOT/bin:$PATH"
+fail() { printf 'dotfiles: %s\n' "$*" >&2; exit 1; }
 
-REINIT="${REINIT:-false}"
-DRYRUN="${DRYRUN:-false}"
-
-DATA="${DATA:-}"
-
-SRC_DIR="${SRC_DIR:-}"
-CFG_DIR="${CFG_FILE:-}"
-DST_DIR="${DST_DIR:-}"
-
-CMD="${1:-}"
+cmd="${1:-}"
+[[ -n "$cmd" ]] || fail 'Specify a chezmoi command.'
 shift
-if [[ -z "${CMD}" ]]; then
-  log::error_exit "No command specified, cannot execute Chezmoi"
-fi
 
-if [[ -n "${DOTFILES_SHELL:-}" ]]; then
-  case "${DOTFILES_SHELL}" in
-    zsh|fish) ;;
-    *) log::error_exit "DOTFILES_SHELL must be zsh or fish" ;;
+case "${DOTFILES_SHELL:-zsh}" in zsh|fish) ;; *) fail 'DOTFILES_SHELL must be zsh or fish.' ;; esac
+case "${DOTFILES_WORK:-0}" in 0|1) ;; *) fail 'DOTFILES_WORK must be 1 or 0.' ;; esac
+
+base=(--source "$SRC_DIR" --config "$CFG_FILE" --debug=false --verbose=false)
+[[ -z "${DST_DIR:-}" ]] || base+=(--destination "$DST_DIR")
+# Keep chezmoi's state beside the config, also when the home is redirected.
+base+=(--persistent-state "$(dirname "$CFG_FILE")/chezmoistate.boltdb")
+
+run() {
+  if [[ "${DRYRUN:-false}" == true ]]; then
+    printf 'DRYRUN chezmoi'
+    printf ' %q' "${base[@]}" "$@"
+    printf '\n'
+  else
+    chezmoi "${base[@]}" "$@"
+  fi
+}
+
+exclude=
+keep=()
+add_exclude() { exclude="${exclude:+$exclude,}$1"; }
+while (( $# )); do
+  case "$1" in
+    --exclude|-x) [[ $# -ge 2 && -n "$2" ]] || fail 'Missing --exclude value.'; add_exclude "$2"; shift ;;
+    --exclude=*) add_exclude "${1#*=}" ;;
+    -x?*) add_exclude "${1#-x}" ;;
+    --) keep+=("$@"); break ;;
+    --debug|--debug=*|--verbose|--verbose=*|-v|-vv|-vvv) ;;
+    --force|--dry-run|-n|--no-tty|--no-pager|--apply|-a|\
+    --recursive|--recursive=*|-r|--parent-dirs|-P|--source-path|--encrypt|\
+    --include=*|--path-style=*|--promptDefaults|--promptChoice=*|--promptBool=*|--promptString=*)
+      keep+=("$1") ;;
+    --include|-i|--path-style|-p|--promptChoice|--promptBool|--promptString)
+      [[ $# -ge 2 && -n "$2" ]] || fail "Missing $1 value."
+      keep+=("$1" "$2")
+      shift ;;
+    -*) fail "Unsupported wrapper option: $1." ;;
+    *) keep+=("$1") ;;
   esac
-fi
+  shift
+done
 
-if [[ -f "${CFG_FILE:-}" && "${DRYRUN}" != "true" ]]; then
-  saved_shell="$(chezmoi --config "${CFG_FILE}" execute-template \
-    '{{ get (get . "config_state" | default dict) "shell" | default "zsh" }}')"
-  if [[ "${CMD}" == "init" ]]; then
-    export DOTFILES_SHELL="${DOTFILES_SHELL:-$saved_shell}"
-  elif [[ -n "${DOTFILES_SHELL:-}" && "${DOTFILES_SHELL}" != "${saved_shell}" ]]; then
-    log::error_exit "Shell selection is saved as ${saved_shell}. Run DOTFILES_SHELL=${DOTFILES_SHELL} make reinit, then make apply."
-  fi
-fi
-
-# build the list of arguments to pass to Chezmoi
-args=("$CMD")
-
-if [[ "${CMD}" == "init" ]]; then
-  if [[ "$REINIT" == "true" ]]; then
-    args+=("--data=false")
-  elif [[ -n "$DATA" ]]; then
-    args+=("--data=$DATA")
-  fi
-fi
-
-# Default to this source directory if another directory is not provided
-if [[ -n "${SRC_DIR}" ]]; then
-  args+=("--source" "${SRC_DIR}")
-else
-  args+=("--source" "${SRC_ROOT}")
-fi
-
-# Chezmoi will default to using "~/.config/chezmoi/chezmoi.[yaml|toml|json]"
-if [[ -n "${CFG_DIR}" ]]; then
-  effective_cfg="${CFG_DIR}"
-
-  # For commands that must decrypt secrets, unlock the passphrase-protected age
-  # identity once and point chezmoi at the plaintext identity so it does not
-  # prompt per encrypted file. A throwaway config is used so the committed config
-  # keeps referencing the encrypted key (raw chezmoi on a new machine still works).
-  if [[ "${CMD}" != "init" ]] && [[ "${DRYRUN}" != "true" ]] && age::should_unlock "${CMD}"; then
-    enc_identity="$(awk -F'"' '/^[[:space:]]*identity:/ {print $2; exit}' "${CFG_DIR}")"
-    if [[ -n "${enc_identity}" ]]; then
-      trap age::cleanup EXIT
-      unlocked_id="$(age::unlock_identity "${enc_identity}")" \
-        || log::error_exit "Could not unlock age-encrypted secrets"
-      # Register in this (parent) shell so the EXIT trap can shred it; the
-      # registration inside the command substitution above ran in a subshell.
-      age::_register_tmpfile "${unlocked_id}"
-      tmp_cfg="$(mktemp "${TMPDIR:-/tmp}/chezmoi-cfg.XXXXXX")"
-      age::_register_tmpfile "${tmp_cfg}"
-      sed "s#^\([[:space:]]*identity:[[:space:]]*\).*#\1\"${unlocked_id}\"#" \
-        "${CFG_DIR}" > "${tmp_cfg}"
-      effective_cfg="${tmp_cfg}"
-      # The temp config has no recognizable extension, so tell chezmoi its format
-      # (derived from the real config's extension; defaults to yaml).
-      cfg_fmt="${CFG_DIR##*.}"
-      case "${cfg_fmt}" in
-        yaml|yml) cfg_fmt="yaml" ;;
-        toml|json) ;;
-        *) cfg_fmt="yaml" ;;
-      esac
-      args+=("--config-format" "${cfg_fmt}")
-      # Preserve the real persistent state (run_once/run_onchange) when overriding.
-      args+=("--persistent-state" "$(dirname "${CFG_DIR}")/chezmoistate.boltdb")
+schema=""
+if [[ -f "$CFG_FILE" && "${DRYRUN:-false}" != true ]]; then
+  schema=$(chezmoi "${base[@]}" execute-template '{{ if and (eq (get . "schema_version" | toString) "2") (kindIs "bool" (get . "work")) (hasKey . "email_work") (hasKey . "email_personal") }}2{{ end }}')
+  if [[ "$cmd" != init && -n "${DOTFILES_SHELL:-}${DOTFILES_WORK:-}" ]]; then
+    saved=$(chezmoi "${base[@]}" execute-template '{{ includeTemplate "shell" . }}:{{ get . "work" }}')
+    case ":${DOTFILES_WORK:-}" in :1) work=true ;; :0) work=false ;; *) work="${saved#*:}" ;; esac
+    if [[ "${DOTFILES_SHELL:-${saved%:*}}:$work" != "$saved" && -n "$schema" ]]; then
+      fail 'Profile or shell selection is saved. Run make reinit with your overrides, then make apply.'
     fi
   fi
+fi
 
-  args+=("--config" "${effective_cfg}")
-  if [[ "${CMD}" == "init" ]]; then
-    # Init requires the templated config-path to also be defined
-    args+=("--config-path" "${CFG_DIR}")
+init_config() {
+  local backup
+  if [[ -f "$CFG_FILE" && -z "$schema" && "${DRYRUN:-false}" != true ]]; then
+    backup="$CFG_FILE.pre-v2.$(date +%Y%m%d%H%M%S).$$"
+    (umask 077; set -o noclobber; cat "$CFG_FILE" > "$backup")
+    printf 'dotfiles: migrating saved configuration (backup: %s).\n' "$backup" >&2
   fi
-fi
+  (umask 077; run init --config-path "$CFG_FILE" --data=true "$@")
+}
 
-# Chezmoi will default to $HOME
-if [[ -n "${DST_DIR}" ]]; then
-  args+=("--destination" "${DST_DIR}")
-fi
-
-# enable debug and verbose logs if VERBOSE is set to a non-zero value
-if [[ $VERBOSE -ge 1 ]]; then
-  args+=("--debug")
-  if [[ $VERBOSE -ge 2 ]]; then
-    args+=("--verbose")
-  fi
-fi
-
-args=("${args[@]}" "$@")
-
-if [[ "${DRYRUN}" == "true" ]]; then
-  arg_str="${args[@]}"
-  log::status "DRYRUN" "$(ansi --green "chezmoi ${arg_str}")"
+unlocked=false
+if age::valid_identity "$HOME/.config/chezmoi/age-identity.txt"; then
+  unlocked=true
 else
-  chezmoi "${args[@]}"
+  printf 'dotfiles: encrypted files skipped; run make unlock.\n' >&2
 fi
+
+args=()
+(( ${#keep[@]} == 0 )) || args=("${keep[@]}")
+if [[ "$cmd" == init ]]; then
+  [[ "$unlocked" == true ]] || add_exclude encrypted
+  [[ -z "$exclude" ]] || args+=(--exclude "$exclude")
+  if [[ "${ASK:-0}" != 1 ]]; then
+    args+=(--no-tty --error-on-conflict)
+  fi
+  init_config "${args[@]}"
+  exit
+fi
+
+if [[ ! -f "$CFG_FILE" ]]; then
+  if [[ "${ASK:-0}" == 1 ]]; then
+    init_config
+  else
+    init_config --no-tty
+  fi
+elif [[ -z "$schema" && "${DRYRUN:-false}" != true ]]; then
+  ASK=0 DOTFILES_SHELL='' DOTFILES_WORK='' DOTFILES_MINIMAL='' init_config --no-tty
+fi
+
+case "$cmd" in
+  apply|diff|status|verify|managed)
+    [[ "$unlocked" == true ]] || add_exclude encrypted
+    public_exclude="$exclude"
+    if [[ "$cmd" == diff && "$unlocked" == true && ",$exclude," != *,encrypted,* ]]; then
+      add_exclude encrypted
+    fi
+    [[ -z "$exclude" ]] || args+=(--exclude "$exclude")
+    args+=(--no-tty)
+    case "$cmd" in
+      apply)
+        args+=(--error-on-conflict)
+        if [[ "${DRYRUN:-false}" != true ]] &&
+           [[ -e "${DST_DIR:-$HOME}/.ssh/config" || -L "${DST_DIR:-$HOME}/.ssh/config" ||
+              -L "${DST_DIR:-$HOME}/.ssh" ]]; then
+          if ! ssh_config_ready=$(chezmoi "${base[@]}" execute-template '{{ includeTemplate "ssh-ready" . }}') ||
+             [[ "$ssh_config_ready" != true ]]; then
+            printf 'dotfiles: keeping existing SSH config; preview make ssh-migrate, then use SSH_MIGRATE_ARGS=--apply.\n' >&2
+          fi
+        fi ;;
+      diff) args+=(--no-pager) ;;
+      *) ;;
+    esac
+    if ! run "$cmd" "${args[@]}"; then
+      if [[ "$cmd" == apply ]]; then
+        printf 'dotfiles: apply stopped; inspect make diff before resolving conflicts or retrying.\n' >&2
+      fi
+      exit 1
+    fi
+    if [[ "$cmd" == diff && "$unlocked" == true && ",$public_exclude," != *,encrypted,* ]]; then
+      args=()
+      (( ${#keep[@]} == 0 )) || args=("${keep[@]}")
+      [[ -z "$public_exclude" ]] || args+=(--exclude "$public_exclude")
+      run status "${args[@]}" --include encrypted --no-tty
+    fi ;;
+  cat)
+    [[ -z "$exclude" ]] || fail 'cat does not support --exclude.'
+    (( ${#args[@]} != 0 )) || fail 'Specify at least one target for cat.'
+    targets=()
+    for target in "${args[@]}"; do
+      [[ "$target" != -* ]] || fail 'cat accepts destination paths only.'
+      if [[ "$target" != /* ]]; then
+        target="${DST_DIR:-$HOME}/${target#./}"
+      fi
+      if [[ "$unlocked" == false && "${DRYRUN:-false}" != true ]]; then
+        path=$(chezmoi "${base[@]}" source-path -- "$target")
+        name="${path##*/}"
+        if [[ "$name" == encrypted_*.age ]]; then
+          continue
+        fi
+      fi
+      targets+=("$target")
+    done
+    if (( ${#targets[@]} )); then
+      run cat --no-tty -- "${targets[@]}"
+    fi ;;
+  add)
+    # Encryption needs only the public recipients file.
+    run add --no-tty --error-on-conflict "${args[@]}" ;;
+  *) fail "Unsupported wrapper command: $cmd. Use raw chezmoi for advanced commands." ;;
+esac

@@ -207,24 +207,30 @@ class NeovimTests(Profile):
         self.assertNotRegex(result.stderr, r"(?m)^E\d+:|Error in ")
         return result
 
-    def test_protection_requires_build_and_respects_resolver(self):
+    def test_protection_is_local_fast_and_does_not_invoke_resolver(self):
         self.file("build/conf/local.conf")
         self.file("build/tmp/work/override.c")
         self.file("build/tmp-blue/work-shared/kernel.c")
         self.file("scratch/tmp/work/loose.c")
+        for fixture in range(100):
+            self.file(f"scratch/dir/file{fixture}.c")
         self.lua("""
           local protect = require("editor.protect")
-          require("editor.yocto").resolve = function(path)
-            if path:match("override") then return { build = root .. "/build", protected = false } end
-            return { state = "none" }
-          end
+          local calls = 0
+          require("editor.yocto").resolve = function() calls = calls + 1; return {} end
           protect.setup()
           open("scratch/tmp/work/loose.c")
           assert(vim.bo.modifiable and not vim.bo.readonly, "non-Yocto tmp/work was blocked")
           open("build/tmp-blue/work-shared/kernel.c")
           assert(not vim.bo.modifiable and vim.bo.readonly, "tmp variant was not protected")
           open("build/tmp/work/override.c")
-          assert(vim.bo.modifiable, "resolver's protected=false was ignored")
+          assert(not vim.bo.modifiable, "build output was not protected")
+          local changes = {}
+          for i = 0, 99 do changes[vim.uri_from_fname(root .. "/scratch/dir/file" .. i .. ".c")] = {} end
+          local start = vim.uv.hrtime()
+          assert(not protect.check({ changes = changes }))
+          assert((vim.uv.hrtime() - start) / 1e6 < 50, "100-file protection check exceeded 50 ms")
+          same(calls, 0)
         """)
 
     def test_inline_copilot_requires_project_and_rejects_credentials(self):
@@ -233,9 +239,12 @@ class NeovimTests(Profile):
                    ".docker/config.json", ".aws/config", ".azure/profile.json", "gh/hosts.yml", "rclone.conf",
                    "prod-secret.json", "foo.env", "foo.env.local", "vars.tfvars", "a.tfstate",
                    "chezmoi/age-identity.txt", "age/keys.txt", "sourcegraph/editor.json", ".zsh_history",
-                   ".local/share/fish/fish_history", "etc/shadow-", "tmp/ansible-password-file")
+                   ".local/share/fish/fish_history", "etc/shadow-", "tmp/ansible-password-file",
+                   "application_default_credentials.json", ".htpasswd", ".authinfo.gpg", "a.keystore",
+                   "containers/auth.json", "wpa_supplicant.conf", "test.kubeconfig", "vault/token", "vault/password")
         self.env["TEST_SECRET_NAMES"] = json.dumps(secrets)
-        for name in (*secrets, "keymap.key.c", "secretary.cpp"):
+        for name in (*secrets, "keymap.key.c", "secretary.cpp", "id_table.c", "id_allocator.hpp",
+                     "secret_store.cpp", "vault/worker.c", "chezmoi/worker.c"):
             self.file("repo/" + name)
         self.file("repo/.git/HEAD")
         self.file("loose.c")
@@ -251,6 +260,17 @@ class NeovimTests(Profile):
           assert(not copilot.allowed(open("repo/alias.c")))
           assert(copilot.should_attach(open("repo/keymap.key.c")))
           assert(copilot.should_attach(open("repo/secretary.cpp")))
+          for _, src in ipairs({"id_table.c", "id_allocator.hpp", "secret_store.cpp", "vault/worker.c", "chezmoi/worker.c"}) do
+            assert(copilot.should_attach(open("repo/" .. src)), src .. " should not be excluded")
+          end
+          local notice
+          vim.notify = function(text) notice = text end
+          open("repo/.htpasswd")
+          copilot.suggest()
+          assert(notice and notice:find("credential", 1, true))
+          open("loose.c")
+          copilot.suggest()
+          assert(notice and notice:find("project", 1, true))
         """)
 
     def test_client_scopes_protection_rename_and_index(self):
@@ -538,7 +558,7 @@ class NeovimTests(Profile):
           assert(not vim.g.autoformat and not vim.o.autowrite and not vim.o.autowriteall)
         """)
 
-    def test_seed_changes_restore_plugins_but_local_updates_survive_restart(self):
+    def test_seed_changes_do_not_update_installed_plugins_at_startup(self):
         repos = self.base / "plugins"
         repos.mkdir()
         pins = {}
@@ -552,6 +572,8 @@ class NeovimTests(Profile):
                                  "user.email=test@example.org", "commit", "-qm", value)
             pins[name] = {"branch": "main", "commit": self.run_command(
                 "git", "-C", str(repo), "rev-parse", "HEAD~1").stdout.strip()}
+        self.file("plugins/LazyVim/lua/lazyvim/init.lua", "")
+        self.file("plugins/lazy.nvim/lua/lazy/init.lua", "")
         self.file("profile/lazy-lock.json", json.dumps(pins))
         self.lua("""
           local state = require("editor.state")
@@ -565,30 +587,32 @@ class NeovimTests(Profile):
           end
           local updated = git("rev-parse", "main")
           local pin = vim.json.decode(state.read(path)).sample.commit
-          package.loaded["lazy.core.config"] = { plugins = { sample = { dir = repo, url = "fixture" } } }
-          local _, runtime, finish = lock.prepare(root .. "/profile", root .. "/plugins")
-          finish()
-          same(git("rev-parse", "HEAD"), pin)
-          git("checkout", "--detach", updated)
-          state.write(runtime, "local update")
+          local runtime = lock.runtime
+          state.write(lock.stamp, vim.fn.sha256(state.read(path)))
+          local runtime_pins = vim.json.decode(state.read(path))
+          runtime_pins.sample.commit = updated
+          state.write(runtime, vim.json.encode(runtime_pins))
           lock.prepare(root .. "/profile", root .. "/plugins")
           same(git("rev-parse", "HEAD"), updated)
-          same(state.read(runtime), "local update")
-          state.write(path, state.read(path) .. "\\n")
-          _, runtime, finish = lock.prepare(root .. "/profile", root .. "/plugins")
+          local seed = vim.json.decode(state.read(path))
+          seed.addition = seed.sample
+          state.write(path, vim.json.encode(seed))
+          local messages = {}
+          vim.notify = function(text) messages[#messages + 1] = text end
+          local system = vim.system
+          vim.system = function() error("startup ran a Git process") end
+          local _, _, finish = lock.prepare(root .. "/profile", root .. "/plugins")
+          vim.system = system
           finish()
-          same(git("rev-parse", "HEAD"), pin)
-          same(state.read(runtime), state.read(path))
-          local impossible = vim.json.decode(state.read(path))
-          impossible.sample.commit = string.rep("a", 40)
-          state.write(path, vim.json.encode(impossible))
-          local ok, _, fallback = pcall(lock.prepare, root .. "/profile", root .. "/plugins")
-          assert(ok, "unavailable pin prevented startup")
-          same(git("rev-parse", "HEAD"), pin)
-          assert(state.read(fallback):find(pin, 1, true))
+          same(git("rev-parse", "HEAD"), updated)
+          local actual = vim.json.decode(state.read(runtime))
+          same(actual.sample.commit, updated)
+          same(actual.addition, seed.addition)
+          assert(vim.wait(1000, function() return #messages > 0 end))
+          same(messages, {"Plugin updates are ready. Run :PluginSync"})
         """)
 
-    def test_seed_rebuilds_existing_parsers_and_recovers_interrupted_apply(self):
+    def test_plugin_sync_prefetches_before_restoring_and_retries_interrupted_build(self):
         repos = self.base / "plugins"
         repos.mkdir()
         pins, updated = {}, {}
@@ -622,33 +646,75 @@ class NeovimTests(Profile):
                 "git", "-C", str(repo), "rev-parse", "HEAD~1").stdout.strip()}
             updated[name] = {"branch": "main", "commit": self.run_command(
                 "git", "-C", str(repo), "rev-parse", "HEAD").stdout.strip()}
-        self.file("profile/lazy-lock.json", json.dumps(pins))
+        self.file("config/nvim/lazy-lock.json", json.dumps(updated))
+        self.file("old.json", json.dumps(pins))
         self.file("next.json", json.dumps(updated))
-        self.env["TEST_OLD_LOCK"] = os.environ.get("TEST_OLD_LOCK", "")
         self.lua("""
           local state = require("editor.state")
-          local lock = vim.env.TEST_OLD_LOCK ~= "" and dofile(vim.env.TEST_OLD_LOCK) or require("editor.lock")
-          local seed = root .. "/profile/lazy-lock.json"
+          local lock = require("editor.lock")
+          local sync = require("editor.plugin_sync")
+          local seed = vim.fn.stdpath("config") .. "/lazy-lock.json"
           local repo = root .. "/plugins/nvim-treesitter"
-          package.loaded["lazy.core.config"] = { plugins = { ["nvim-treesitter"] = { dir = repo, url = "fixture" } } }
-          local _, runtime, finish = lock.prepare(root .. "/profile", root .. "/plugins")
-          finish()
+          local old_seed = state.read(root .. "/old.json")
+          local next_seed = state.read(root .. "/next.json")
+          state.write(lock.runtime, old_seed)
+          state.write(lock.stamp, vim.fn.sha256(old_seed))
+          local before, after = vim.json.decode(old_seed), vim.json.decode(next_seed)
+          local plugins = {}
+          local function command(dir, ...)
+            local value = vim.system({"git", "-C", dir, ...}, { text = true }):wait()
+            assert(value.code == 0, value.stderr)
+            return vim.trim(value.stdout)
+          end
+          for name, revision in pairs(before) do
+            local dir = root .. "/plugins/" .. name
+            command(dir, "checkout", "--detach", revision.commit)
+            plugins[name] = { name = name, dir = dir, url = "fixture", _ = { installed = true } }
+          end
+          package.loaded["lazy.core.config"] = { plugins = plugins, options = { root = root .. "/plugins" } }
+          package.loaded["lazy.manage.git"] = { info = function(dir) return { commit = command(dir, "rev-parse", "HEAD") } end }
+          local lockfile = {}
+          package.loaded["lazy.manage.lock"] = lockfile
+          package.loaded["lazy.core.plugin"] = { has_errors = function() return false end }
           local legacy = vim.fn.stdpath("data") .. "/site/parser/cpp.so"
           state.write(legacy, "old binary")
-          local old_seed = state.read(seed)
-          local next_seed = state.read(root .. "/next.json")
+          local interrupt = true
+          package.loaded["lazy.manage"] = {
+            run = function(_, opts)
+              for _, plugin in ipairs(opts.plugins) do
+                command(plugin.dir, "checkout", "--detach", lockfile.lock[plugin.name].commit)
+              end
+            end,
+            build = function()
+              if interrupt then error("interrupted build") end
+              lock.rebuild_parsers(root .. "/plugins")
+            end,
+          }
+          local invalid = vim.deepcopy(after)
+          invalid["nvim-treesitter"].commit = string.rep("d", 40)
+          state.write(seed, vim.json.encode(invalid))
+          local ok, failure = pcall(sync.worker)
+          assert(not ok and failure:find("Could not fetch", 1, true))
+          for name, revision in pairs(before) do
+            same(command(plugins[name].dir, "rev-parse", "HEAD"), revision.commit)
+          end
           state.write(seed, next_seed)
-          _, runtime, finish = lock.prepare(root .. "/profile", root .. "/plugins")
+          local stale = repo .. "/.git/index.lock"
+          state.write(stale, "")
+          ok, failure = pcall(sync.worker)
+          assert(not ok and failure:find(stale, 1, true))
+          vim.uv.fs_unlink(stale)
+          ok, failure = pcall(sync.worker)
+          assert(not ok and failure:find("interrupted build", 1, true))
+          same(state.read(lock.runtime), old_seed)
+          interrupt = false
+          sync.worker()
           local next_pin = vim.json.decode(next_seed)["nvim-treesitter"].commit
           local parser = vim.fn.stdpath("data") .. "/dotfiles-parsers/" .. next_pin .. "/parser/cpp.so"
           assert(state.read(parser) == "updated\\n", "seed update did not rebuild the installed parser")
           same(state.read(legacy), "old binary")
-          -- Abandon before verification and simulate a restart with the old seed.
-          state.write(seed, old_seed)
-          lock.prepare(root .. "/profile", root .. "/plugins")
-          same(state.read(runtime), old_seed)
-          local revision = vim.system({ "git", "-C", repo, "rev-parse", "HEAD" }, { text = true }):wait().stdout
-          same(vim.trim(revision), vim.json.decode(old_seed)["nvim-treesitter"].commit)
+          same(state.read(lock.runtime), next_seed)
+          same(state.read(lock.stamp), vim.fn.sha256(next_seed))
         """)
 
 

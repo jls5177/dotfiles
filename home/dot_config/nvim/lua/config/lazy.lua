@@ -5,7 +5,8 @@ vim.g.ai_cmp = false
 vim.g.lazyvim_json = require("editor.state").dir .. "/lazyvim.json"
 
 local root = vim.fn.stdpath("data") .. "/lazy"
-local path, lockfile, verify = require("editor.lock").prepare(vim.fn.stdpath("config"), root)
+local editor_lock = require("editor.lock")
+local path, lockfile, verify = editor_lock.prepare(vim.fn.stdpath("config"), root)
 vim.opt.rtp:prepend(path)
 
 require("lazy").setup({
@@ -25,9 +26,11 @@ require("lazy").setup({
   },
   root = root,
   lockfile = lockfile,
+  install = { missing = vim.env.DOTFILES_PLUGIN_SYNC ~= "1" },
   checker = { enabled = false },
   change_detection = { enabled = false },
   local_spec = false,
   rocks = { enabled = false },
 })
 verify()
+editor_lock.command()

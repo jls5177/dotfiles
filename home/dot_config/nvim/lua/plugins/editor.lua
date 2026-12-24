@@ -25,11 +25,16 @@ return {
   {
     "nvim-treesitter/nvim-treesitter",
     build = function()
+      local root = vim.fn.stdpath("data") .. "/lazy"
+      if vim.env.DOTFILES_PARSER_REBUILD == "1" then
+        require("editor.lock").rebuild_parsers(root)
+        return
+      end
       if vim.env.DOTFILES_NVIM_CHECK == "1" then
         return
       end
       local treesitter = require("nvim-treesitter")
-      treesitter.setup({ install_dir = require("editor.lock").parser_dir(vim.fn.stdpath("data") .. "/lazy", true) })
+      treesitter.setup({ install_dir = require("editor.lock").parser_dir(root) })
       if #treesitter.get_installed("parsers") == 0 then
         return
       end
@@ -41,8 +46,8 @@ return {
       end
     end,
     opts = function(_, opts)
-      opts.install_dir = require("editor.lock").parser_dir(vim.fn.stdpath("data") .. "/lazy", true)
-      if vim.env.DOTFILES_NVIM_CHECK == "1" then
+      opts.install_dir = require("editor.lock").parser_dir(vim.fn.stdpath("data") .. "/lazy")
+      if vim.env.DOTFILES_NVIM_CHECK == "1" or vim.env.DOTFILES_PLUGIN_SYNC == "1" then
         opts.ensure_installed = {}
       end
     end,

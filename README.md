@@ -280,8 +280,11 @@ Debian/Ubuntu, or `pacman -S clang` on Arch. Without `clangd`, text search
 still works.
 `make nvim-update` tests plugin updates in isolation before writing the seed
 lock for review. Neovim keeps its writable copy outside the deployed config.
-If a new seed is unavailable offline, Neovim keeps the previous working
-plugins and retries the update on a later launch.
+Startup uses installed plugins without updating them. When a new seed is
+available, run `:PluginSync` (requires Python 3), then restart Neovim. Sync
+checks every pin before changing checkouts and rebuilds installed parsers.
+If interrupted, rerun `:PluginSync`. If it reports a Git `index.lock`,
+check that no Git process is using that path before removing the lock.
 
 | Key | Action |
 | --- | --- |

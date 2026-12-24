@@ -77,6 +77,20 @@ def main():
                                env=env, check=True, capture_output=True)
         runtime.write_text(SEED.read_text())
         headless(nvim, env, """lua local ok, err = pcall(function()
+          local lock = require("editor.lock")
+          local state = require("editor.state")
+          local seed = state.read(vim.fn.stdpath("config") .. "/lazy-lock.json")
+          local synced, failure
+          vim.notify = function(message, ...)
+            synced = synced or message == "Plugins synced. Restart Neovim."
+            if message:match("^PluginSync failed") then failure = message end
+          end
+          vim.cmd.PluginSync()
+          assert(vim.wait(300000, function() return synced or failure end), "PluginSync timed out")
+          assert(synced, failure)
+          assert(state.read(lock.stamp) == vim.fn.sha256(seed), "PluginSync did not apply the seed")
+        end); if not ok then io.stderr:write(tostring(err) .. "\\n"); vim.cmd.cquit() end""".replace("\n", " "))
+        headless(nvim, env, """lua local ok, err = pcall(function()
           assert(not vim.g.autoformat and not vim.o.autowrite, "automatic edits are enabled")
           assert(vim.wait(10000, function() return vim.fn.exists(":YoctoIndex") == 2 end),
             "editor startup did not finish")
@@ -88,7 +102,7 @@ def main():
           local state = require("editor.state")
           local seed = state.read(vim.fn.stdpath("config") .. "/lazy-lock.json")
           assert(state.read(state.dir .. "/lazy-seed.sha256") == vim.fn.sha256(seed),
-            "seed reconciliation fell back to the previous profile")
+            "seed was not applied by PluginSync")
           vim.cmd.checkhealth({ args = {"lazy", "lazyvim"} })
           assert(vim.wait(10000, function() return vim.bo.filetype == "checkhealth" end),
             "checkhealth did not finish")

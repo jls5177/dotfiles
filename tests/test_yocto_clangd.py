@@ -488,7 +488,8 @@ Path(a.o).write_text(json.dumps(entries))
                      "unpacked/1/sources-unpack/include/a.h", "good/1/git/a.c", "good/1/image/x",
                      "linux-acme/6/linux-board-build/Makefile", "linux-firmware/1/git/WHENCE",
                      "helper/1/upstream-1/main.c", "helper/1/sources-unpack/helper.sh",
-                     "tree/1/CMakeLists.txt", "tree/1/src/main.c"):
+                     "tree/1/CMakeLists.txt", "tree/1/src/main.c",
+                     "bus/1/main.c", "bus/1/i2c/bus.c", "bus/1/spi/bus.c"):
             write(work / path)
         kernel = write(self.build / "tmp/work-shared/board/kernel-source/Kbuild").parent
         blocked = work / "good/1/image"
@@ -502,6 +503,7 @@ Path(a.o).write_text(json.dumps(entries))
         self.assertEqual((farm / "linux-firmware").resolve(), (work / "linux-firmware/1/git").resolve())
         self.assertEqual((farm / "helper").resolve(), (work / "helper/1/upstream-1").resolve())
         self.assertEqual({p.name for p in (farm / "tree").iterdir()}, {"CMakeLists.txt", "src"})
+        self.assertEqual({p.name for p in (farm / "bus").iterdir()}, {"main.c", "i2c", "spi"})
 
 
 if __name__ == "__main__":

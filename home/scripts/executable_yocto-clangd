@@ -51,6 +51,7 @@ NON_BUILD_DIRS = (OTHER_WORK_DIRS - {"build"}) | {
 
 # Task output that some recipes leave in WORKDIR, next to a source directory with a similar name.
 CODE_FILE = re.compile(r"\.(c|cc|cpp|cxx|h|hh|hpp|py|rs|go|sh|S)$|^(CMakeLists\.txt|Makefile|meson\.build)$")
+VERSIONED = re.compile(r"[-_]v?\d")
 OUTPUT_DIR = re.compile(r"^(sstate-|deploy-|intercept_scripts|oe-rootfs|rootfs|image|dummylib|gcc-\d|autom4te\.cache$|\.libs$|CMakeFiles$|linux-.*-build$)|\.sstate$|-manifest$|-image-complete$")
 # Built once for the toolchain from the shared GCC tree; their WORKDIR holds only output.
 TOOLCHAIN = re.compile(r"(libgcc|gcc-runtime|gcc-sanitizers|libgfortran|gcc-source)")
@@ -209,8 +210,8 @@ def unpacked_source(workdir):
         [p for p in names if p.name in ("git", "source")],
         [p for p in other if p.name == recipe or p.name.startswith(recipe + "-")],
         [p for p in unpacked if p.name == "git" or p.name.startswith(recipe)],
-        [p for p in other if re.search(r"\d", p.name)],
-        [p for p in unpacked if re.search(r"\d", p.name)],
+        [p for p in other if VERSIONED.search(p.name)],
+        [p for p in unpacked if VERSIONED.search(p.name)],
     ):
         if found:
             return found[0]

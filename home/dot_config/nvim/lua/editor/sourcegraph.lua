@@ -259,6 +259,9 @@ end
 
 local function fetch(config, row, buf, opened)
   prepare_buffer(buf)
+  if opened then
+    vim.b[buf].sourcegraph_open_line = row.line
+  end
   if vim.b[buf].sourcegraph_loading then
     return
   end
@@ -274,6 +277,8 @@ local function fetch(config, row, buf, opened)
       return
     end
     vim.b[buf].sourcegraph_loading = nil
+    local open_line = vim.b[buf].sourcegraph_open_line
+    vim.b[buf].sourcegraph_open_line = nil
     if err or type(file) ~= "table" or file.binary or type(file.content) ~= "string" then
       return notify(err or "Sourcegraph did not return a text file at that exact revision", vim.log.levels.WARN)
     end
@@ -286,11 +291,11 @@ local function fetch(config, row, buf, opened)
     bo.modified, bo.modifiable, bo.readonly = false, false, true
     bo.filetype = vim.filetype.match({ filename = row.path, contents = {} }) or ""
     vim.b[buf].sourcegraph_loaded = true
-    if opened then
+    if open_line then
       vim.api.nvim_set_current_buf(buf)
     end
     if vim.api.nvim_get_current_buf() == buf then
-      vim.api.nvim_win_set_cursor(0, { math.min(row.line, vim.api.nvim_buf_line_count(buf)), 0 })
+      vim.api.nvim_win_set_cursor(0, { math.min(open_line or row.line, vim.api.nvim_buf_line_count(buf)), 0 })
     end
   end)
 end
@@ -313,6 +318,7 @@ function M.open(config, row)
   end
   local buf = buffer(uri(row))
   if not vim.api.nvim_buf_is_loaded(buf) then
+    vim.b[buf].sourcegraph_loaded = nil
     vim.fn.bufload(buf)
   end
   if vim.b[buf].sourcegraph_loaded then

@@ -4,14 +4,17 @@ local M = {}
 local file = state.dir .. "/copilot-mode"
 local next_mode = { off = "manual", manual = "inline", inline = "off" }
 local requested = {}
-local private_dirs = { ".ssh", ".gnupg", ".kube", ".aws", ".azure", "vault", ".vault", "chezmoi" }
+local private_dirs = { ".ssh", ".gnupg", ".kube", ".aws", ".azure", ".vault" }
 local private_names = {
   ".git-credentials", ".npmrc", ".pypirc", ".pgpass", ".my.cnf", "rclone.conf", "shadow", "shadow-",
   "gshadow", "gshadow-", "master.passwd", "master.passwd-", "fish_history", ".bash_history", ".zsh_history",
   ".sh_history", ".history", ".python_history", ".psql_history", ".lesshst", ".node_repl_history",
+  "application_default_credentials.json", ".htpasswd", "wpa_supplicant.conf",
 }
 local private_ext = { age = true, pem = true, key = true, p12 = true, pfx = true, jks = true, kdbx = true,
-  gpg = true, asc = true, tfvars = true, tfstate = true }
+  gpg = true, asc = true, tfvars = true, tfstate = true, keystore = true, kubeconfig = true }
+local source_ext = { c = true, cc = true, cpp = true, cxx = true, h = true, hh = true, hpp = true, hxx = true,
+  go = true, rs = true, py = true, lua = true, js = true, ts = true, java = true, swift = true, rb = true }
 
 function M.mode()
   local mode = vim.trim(state.read(file) or "")
@@ -21,15 +24,19 @@ end
 local function secret(path)
   path = path:lower()
   local name = vim.fs.basename(path)
-  if vim.tbl_contains(private_names, name) or private_ext[name:match("%.([^.]+)$")]
-    or name:match("^id_") and not name:match("%.pub$")
+  local ext = name:match("%.([^.]+)$")
+  local source = source_ext[ext]
+  if vim.tbl_contains(private_names, name) or private_ext[ext]
+    or not source and name:match("^id_") and not name:match("%.pub$")
+    or name:match("^%.authinfo")
     or name:match("^%.env") or name:match("%.env$") or name:find(".env.", 1, true)
     or name:match("%.tfstate%.") or name:match("%.tfvars%.")
-    or name:match("^%.?credentials") or name:match("^%.?netrc") or name:match("^%.?vault")
-    or name:match("%f[%w]secrets?%f[%W]") or name:match("%f[%w]passw[do][^._-]*%f[%W]")
+    or name:match("^%.?credentials") or name:match("^%.?netrc")
+    or not source and (name:match("^%.?vault") or name:match("%f[%w]secrets?%f[%W]")
+      or name:match("%f[%w]passw[do][^._-]*%f[%W]"))
     or name:match("^%.?age[-_.]identity") or name:match("^%.?[^/]*_history$")
     or path:match("/%.docker/config%.json$") or path:match("/gh/hosts%.yml$")
-    or path:match("/age/keys%.txt$") or path:match("/sourcegraph/editor%.json$")
+    or path:match("/age/keys%.txt$") or path:match("/sourcegraph/editor%.json$") or path:match("/containers/auth%.json$")
     or path:match("^/run/") or path:match("^/var/run/") or path:match("^/private/var/run/") or path:match("^/dev/shm/")
   then
     return true
@@ -39,8 +46,10 @@ local function secret(path)
       return true
     end
   end
-  for dir in path:gmatch("/([^/]+)/") do
-    if dir:match("^%.?vault[-_.]") or dir:match("%f[%w]secrets?%f[%W]") then
+  for dir in vim.fs.dirname(path):gmatch("[^/]+") do
+    if not source and (dir == "vault" or dir == "chezmoi" or dir:match("^%.?vault[-_.]")
+      or dir:match("%f[%w]secrets?%f[%W]"))
+    then
       return true
     end
   end
@@ -170,7 +179,11 @@ end
 
 function M.suggest()
   local buf = vim.api.nvim_get_current_buf()
-  if M.mode() == "off" or not M.allowed(buf) then
+  if not M.allowed(buf) then
+    return vim.notify("Copilot: unavailable for a credential or non-file buffer")
+  elseif not project(buf) then
+    return vim.notify("Copilot: open a file in a Git or Yocto project")
+  elseif M.mode() == "off" then
     return
   end
   requested[buf] = true

@@ -1,3 +1,21 @@
+# Upload LFS objects first: GitLab rejects refs whose objects it lacks, and the LFS
+# pre-push hook that normally sends them may not be installed in the repository.
+_git_backup_lfs() {
+    local repo="$1" url="$2" default="$3"
+    if [[ ! -d "$repo/.git/lfs/objects" && -z "$(git -C "$repo" log --branches --tags -1 \
+        --format=%h -Sfilter=lfs -- '*.gitattributes')" ]]; then
+        return 0
+    fi
+    # GitLab creates a new project when a push connects; LFS needs it to exist.
+    git -C "$repo" push --quiet --dry-run --no-verify --recurse-submodules=no "$url" \
+        "refs/heads/${default}:refs/heads/${default}" || return
+    if ! git -C "$repo" -c lfs.locksverify=false lfs push --all "$url"; then
+        printf 'LFS upload failed for %s; its branches were not pushed.\n' "$repo" >&2
+        printf 'If objects are reported missing, download them first: git -C "%s" lfs fetch --all\n' "$repo" >&2
+        return 1
+    fi
+}
+
 git-backup() {
     local root="${1:-.}" group="${2:-backup}" host="${DOTFILES_GIT_BACKUP_HOST:-}"
     local assignment gitdir repo dest url branch default branches tags origin head
@@ -87,8 +105,9 @@ git-backup() {
         group="${dest%/*}"
         url="git@${host}:${dest}.git"
         printf '\n%s -> %s\n' "$repo" "$url"
-        if git -C "$repo" push --recurse-submodules=no "$url" "refs/heads/${default}:refs/heads/${default}" &&
-           git -C "$repo" push --recurse-submodules=no "$url" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'; then
+        if _git_backup_lfs "$repo" "$url" "$default" &&
+           git -C "$repo" -c lfs.locksverify=false push --recurse-submodules=no "$url" "refs/heads/${default}:refs/heads/${default}" &&
+           git -C "$repo" -c lfs.locksverify=false push --recurse-submodules=no "$url" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'; then
             pushed=$((pushed + 1))
         else
             failed=$((failed + 1))

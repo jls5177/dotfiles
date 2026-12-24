@@ -428,26 +428,41 @@ fi''')
         for key, value in (("user.name", "Test"), ("user.email", "test@example.org"),
                            (f"url.{remotes}/.insteadOf", "git@backup.test:")):
             self.run_command(["git", "config", "--global", key, value])
-        for name in ("broken", "checked", "unchecked"):
+        for name in ("broken", "checked", "lfs", "lfs-missing", "unchecked"):
             repo = repos / name
             self.run_command(["git", "init", "-q", repo])
             self.run_command(["git", "-C", repo, "symbolic-ref", "HEAD", "refs/heads/master"])
+            if name.startswith("lfs"):
+                (repo / ".gitattributes").write_text("*.bin filter=lfs\n")
+                self.run_command(["git", "-C", repo, "add", ".gitattributes"])
             self.run_command(["git", "-C", repo, "commit", "-q", "--allow-empty", "-m", "x"])
             self.run_command(["git", "-C", repo, "branch", "dev/topic"])
             self.run_command(["git", "-C", repo, "tag", "v1"])
         self.stub("gum", '''
 printf '%s\\n' "$*" >> "$GUM_LOG"
 if [ "$1" = choose ]; then
-  for arg; do case "$arg" in *". broken "*|*". checked "*) printf '%s\\n' "$arg" ;; esac; done
+  for arg; do case "$arg" in *". unchecked "*) ;; *". "*) printf '%s\\n' "$arg" ;; esac; done
 else
   for arg; do last="$arg"; done
   printf '%s\\n' "$last"
 fi''')
+        lfs_log = self.base / "lfs.log"
+        self.env["LFS_LOG"] = str(lfs_log)
+        # Stub at the git level: Apple's git prefers its bundled git-lfs over PATH.
+        self.env["REAL_GIT"] = shutil.which("git", path=self.env["PATH"])
+        self.stub("git", '''
+case " $* " in
+  *" lfs push "*)
+    printf '%s\\n' "$*" | sed "s/.* lfs push/push/" >> "$LFS_LOG"
+    case "$*" in *lfs-missing.git) exit 2 ;; esac ;;
+  *) exec "$REAL_GIT" "$@" ;;
+esac''')
         library = ROOT / "home/dot_config/shell/git_backup.bash"
         for shell in (["bash", "-c"], ["zsh", "-fc"]):
             with self.subTest(shell=shell[0]):
                 shutil.rmtree(remotes, ignore_errors=True)
-                for name in ("checked", "unchecked"):
+                lfs_log.unlink(missing_ok=True)
+                for name in ("checked", "lfs", "lfs-missing", "unchecked"):
                     self.run_command(["git", "init", "-q", "--bare", remotes / f"team/{name}.git"])
                 master, slave = pty.openpty()
                 try:
@@ -460,10 +475,14 @@ fi''')
                     os.close(master)
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 1, output)
-                self.assertIn("Found: 3  Pushed: 1  Skipped: 1  Failed: 1", output)
+                self.assertIn("Found: 5  Pushed: 2  Skipped: 1  Failed: 2", output)
                 self.assertIn(f"Backup failed: {repos.resolve()}/broken", output)
-                for name, refs in (("checked", ["refs/heads/dev/topic", "refs/heads/master",
-                                                "refs/tags/v1"]), ("unchecked", [])):
+                self.assertIn(f"Backup failed: {repos.resolve()}/lfs-missing", output)
+                self.assertEqual(lfs_log.read_text().splitlines(), [
+                    f"push --all git@backup.test:team/{name}.git" for name in ("lfs-missing", "lfs")])
+                everything = ["refs/heads/dev/topic", "refs/heads/master", "refs/tags/v1"]
+                for name, refs in (("checked", everything), ("lfs", everything),
+                                   ("lfs-missing", []), ("unchecked", [])):
                     pushed = self.run_command(["git", f"--git-dir={remotes}/team/{name}.git",
                                                "for-each-ref", "--format=%(refname)"])
                     self.assertEqual(pushed.stdout.split(), refs)

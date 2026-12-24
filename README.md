@@ -185,7 +185,8 @@ literal `KEY=value` format; the file is not executed. `git-backup` needs
 `DOTFILES_GIT_BACKUP_HOST` in the environment or `~/.config/dotfiles/local.env`.
 Set that to an SSH hostname, not a URL. It opens a checklist with nothing
 selected (`x` toggles a repository, `ctrl+a` toggles all or none), then asks for
-each selected repository's destination. The work-only `pymctp-analyze` uses
+each selected repository's destination. Repositories that use Git LFS also upload
+their LFS objects, which needs `git-lfs`. The work-only `pymctp-analyze` uses
 `pymctp` on PATH or the executable at `DOTFILES_PYMCTP_BIN`.
 `git-gen-commit` drafts commit messages with locally installed Ollama models;
 it does not install Ollama, download models, or commit without confirmation.

@@ -1,7 +1,7 @@
 -- Run against an installed profile. Audit after all plugins have loaded, then
 -- exercise mappings through the input queue (also runs inside a real tmux pane).
 local function run()
-  local picked, renamed
+  local picked, renamed, accepted, suggested
   local fzf = require("fzf-lua")
   fzf.files = function(opts) picked = opts.prompt end
   fzf.live_grep = function(opts) picked = opts.prompt end
@@ -10,7 +10,10 @@ local function run()
   -- and mappings without attaching the service in the fixture.
   package.loaded["copilot"] = { setup = function() end }
   package.loaded["copilot.client"] = { buf_attach = function() end, buf_detach_if_attached = function() end }
-  package.loaded["copilot.suggestion"] = { accept = function() end, setup = function() end, dismiss = function() end }
+  package.loaded["copilot.suggestion"] = {
+    accept = function() accepted = true end, setup = function() end, dismiss = function() end,
+  }
+  require("editor.copilot").suggest = function() suggested = true end
   if not vim.g.did_very_lazy then
     vim.api.nvim_exec_autocmds("User", { pattern = "VeryLazy" })
   end
@@ -71,6 +74,29 @@ local function run()
   press(" sb")
   assert(vim.api.nvim_buf_get_name(0):match("/fixture%.bbappend$"))
   vim.api.nvim_set_current_buf(source)
+  local explorer, explored = Snacks.explorer
+  Snacks.explorer = function(opts) explored = opts.cwd end
+  press(" e")
+  Snacks.explorer = explorer
+  assert(explored == vim.fn.getcwd(), "Space e did not open the workspace tree")
+  local sourcegraph = require("editor.sourcegraph")
+  local search = sourcegraph.search
+  local sent
+  sourcegraph.search = function(word, typed) sent = { word, typed } end
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  press(" sX")
+  assert(sent and sent[1] == "require" and not sent[2], "Space sX did not search the current word")
+  press(" sQ")
+  assert(sent and sent[1] == "require" and sent[2], "Space sQ did not open the typed search")
+  sourcegraph.search = search
+  local copilot = require("editor.copilot")
+  local state = require("editor.state")
+  state.write(state.dir .. "/copilot-mode", "manual\n")
+  press("i<M-;><M-l><Esc>")
+  assert(suggested and accepted, "Copilot insert mappings did not invoke their actions")
+  local before = copilot.mode()
+  press(" ua")
+  assert(copilot.mode() ~= before, "Space ua did not cycle Copilot")
   vim.opt.splitright = false
   vim.cmd.vsplit()
   local left = vim.api.nvim_get_current_win()
@@ -78,6 +104,14 @@ local function run()
   assert(vim.api.nvim_get_current_win() ~= left, "Ctrl-l did not navigate the split")
   press("<C-h>")
   assert(vim.api.nvim_get_current_win() == left, "Ctrl-h did not navigate the split")
+  vim.cmd.only()
+  vim.opt.splitbelow = false
+  vim.cmd.split()
+  local top = vim.api.nvim_get_current_win()
+  press("<C-j>")
+  assert(vim.api.nvim_get_current_win() ~= top, "Ctrl-j did not navigate the split")
+  press("<C-k>")
+  assert(vim.api.nvim_get_current_win() == top, "Ctrl-k did not navigate the split")
   vim.cmd.only()
   -- The default LazyVim LSP rename is intentionally kept, not reimplemented.
   local rpc = function(dispatch)
@@ -101,6 +135,8 @@ local function run()
   vim.ui.input = function(_, callback) callback("renamed") end
   press(" cr")
   assert(renamed, "rename did not call the LSP mapping")
+  press(" sJ")
+  assert(vim.bo.filetype == "grug-far", "Space sJ did not open search and replace")
   table.sort(dump)
   vim.fn.writefile(dump, "mapping-audit.txt")
   assert(#mismatches == 0, table.concat(mismatches, "\n"))

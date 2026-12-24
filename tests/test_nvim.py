@@ -162,6 +162,15 @@ class EditorInstallTests(Profile):
         default.touch()
         self.assertIn("Normal dotfiles", self.install(check=False).stderr)
         self.assertFalse((nvim / "init.lua").exists())
+        # The opt-in skips only that refusal; existing files still stop the install.
+        blocked = self.install("EDITOR_ALONGSIDE=1", check=False)
+        self.assertNotIn("Normal dotfiles", blocked.stderr)
+        self.assertIn("  scripts\n", blocked.stderr)
+        (nvim / "local.vim").unlink()
+        (self.home / "scripts").unlink()
+        self.install("EDITOR_ALONGSIDE=1")
+        self.assertTrue((nvim / "init.lua").exists())
+        self.assertEqual(default.read_text(), "")
 
 
 @unittest.skipUnless(NVIM, "Neovim not installed")

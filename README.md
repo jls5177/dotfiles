@@ -270,7 +270,8 @@ clone the repo, then run `make editor DRYRUN=true` to preview and `make editor`
 to install just the editor profile. It prints the package command if tools are
 missing; it never installs packages or needs age. It keeps its own state in
 `~/.local/state/dotfiles-editor` and stops rather than overwriting local editor
-files. **Do not run `make unlock` on an editor-only host.** Start with `tmux`,
+files. If an older install of the full dotfiles is present, it refuses unless you
+add `EDITOR_ALONGSIDE=1`. **Do not run `make unlock` on an editor-only host.** Start with `tmux`,
 then type `nvim`. With the full dotfiles, `vim` and `$EDITOR` use Neovim when
 it is installed.
 

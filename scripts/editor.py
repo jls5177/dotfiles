@@ -244,8 +244,9 @@ def apply(home, state, dry_run):
 
 def main():
     home = Path.home().resolve(strict=True)
-    if normal_profile(home):
-        sys.exit("Normal dotfiles are already installed or configured; use their normal apply instead.")
+    if normal_profile(home) and os.environ.get("EDITOR_ALONGSIDE") != "1":
+        sys.exit("Normal dotfiles are already installed or configured; use their normal apply instead.\n"
+                 "If that install is too old to include the editor, run: make editor EDITOR_ALONGSIDE=1")
     state = home / STATE
     if state.is_symlink() or unsafe_parent(home, state):
         sys.exit("Refusing unsafe editor state directory.")

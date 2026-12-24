@@ -28,9 +28,10 @@ DRIVER_GLOBS = ",*?[]{}\\\r\n"
 SHARD_NAME = re.compile(r"(.+)\.[0-9a-fA-F]{16}\.idx\Z")
 SHARD_DIR = Path(".cache/clangd/index")
 LINK_FALLBACK = {errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP, errno.ENOSYS}
-# Only driver errors reproduced with real clangd belong here.
+# Only clangd failures reproduced against a real database belong here.
 DROP_FLAGS = {
     "-mabi=lp64": "Clang 23 rejects GCC's AArch64 ABI spelling; LP64 is already the default.",
+    "-Werror": "Clang promotes different warnings than GCC; keep warnings and explicit -Werror= rules.",
 }
 OTHER_WORK_DIRS = {
     "build", "git", "sources-unpack", "source", "temp", "pseudo",

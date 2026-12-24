@@ -291,6 +291,9 @@ trusted builds: clangd can execute those compiler paths, and `--kernel` runs
 the build's own kernel generator. Start with selected recipes and a small
 clangd job count.
 
+The cache drops blanket `-Werror` so Clang-only warnings remain warnings.
+Explicit `-Werror=…` rules and actual compiler errors still appear.
+
 Exit codes: `0` success (including `resolve` for ordinary files), `1` no
 usable requested index or an operational error, `2` command-line usage error,
 and `130` interrupted. Rejected commands are reported without hiding usable

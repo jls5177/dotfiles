@@ -78,6 +78,7 @@ class YoctoClangdTests(unittest.TestCase):
     def test_normalizes_command_and_arguments_and_merges_by_recipe(self):
         _, source, db, cc, entries = self.make_recipe(nested="target build")
         first = entries[0]
+        first["arguments"][1:1] = ["-Werror", "-Werror=format-security", "-Wconversion"]
         first["command"] = " ".join(map(shlex.quote, first.pop("arguments")))
         entries.append(dict(first, command=first["command"].replace("a b", "different")))
         write(db, json.dumps(entries))
@@ -89,7 +90,8 @@ class YoctoClangdTests(unittest.TestCase):
         self.assertEqual(result["query_drivers"], [str(cc)])
         self.assertEqual(self.read_scope(result), [
             {"directory": str(db.parent), "file": str(source),
-             "arguments": [str(cc), "-DNAME=a b", "-c", entries[0]["file"]]}])
+             "arguments": [str(cc), "-Werror=format-security", "-Wconversion",
+                           "-DNAME=a b", "-c", entries[0]["file"]]}])
         _, other, other_db, _, _ = self.make_recipe("phosphor-logging", src="sources-unpack/source")
         self.assertEqual(self.resolve(other)["state"], "unindexed")
         self.index("phosphor-logging")

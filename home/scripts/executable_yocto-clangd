@@ -27,6 +27,7 @@ DATABASE = "compile_commands.json"
 RECIPE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]*\Z")
 DRIVER_GLOBS = ",*?[]{}\\\r\n"
 WRAPPERS = {"ccache", "icecc", "distcc"}
+HOST_COMPILER = re.compile(r"not found in recipe sysroots.*: (gcc|cc|clang|g\+\+|c\+\+)$")
 LEASE_NAME = re.compile(r"\.lease-([1-9][0-9]{0,9})\Z")
 LEASE_GRACE_NS = 60 * 10**9
 SHARD_NAME = re.compile(r"(.+)\.[0-9a-fA-F]{16}\.idx\Z")
@@ -285,6 +286,15 @@ def kernel_version(root):
     return tuple(int(match[1]) for match in found) if all(found) else None
 
 
+def built_version(obj, root):
+    """Return the version an object directory was built from; its source tree may have moved on since."""
+    try:
+        match = re.match(r"(\d+)\.(\d+)\.(\d+)", (obj / "include/config/kernel.release").read_text())
+    except (OSError, UnicodeDecodeError):
+        match = None
+    return tuple(map(int, match.groups())) if match else kernel_version(root)
+
+
 def dotted(version):
     return ".".join(map(str, version))
 
@@ -306,28 +316,47 @@ def workspace_builds(path):
     return []
 
 
-def kernel_choices(checkout):
-    """Return (whether there are builds, the kernel builds whose settings suit checkout)."""
-    builds = workspace_builds(checkout)
+def kernel_choices(checkout, logical, every):
+    """Return (whether there are builds, the kernel builds whose settings suit checkout, best first)."""
+    builds = workspace_builds(checkout) or workspace_builds(logical)
     version = kernel_version(checkout)
     layouts = [(build, layout) for build in builds for layout in kernel_layout(build)]
     # Stable updates keep the same configuration and headers, so compare only the first two numbers.
     layouts = [(build, layout) for build, layout in layouts
-               if (kernel_version(layout[3]) or ())[:2] == version[:2]]
+               if (built_version(layout[2], layout[3]) or ())[:2] == version[:2]]
     try:
         remotes = (checkout / ".git/config").read_text(encoding="utf-8", errors="replace")
     except OSError:
         remotes = ""
     # A build that uses this very tree, or that it was cloned from, is certainly the right one.
-    related = [(build, layout) for build, layout in layouts
-               if layout[3].resolve() == checkout or re.search(rf"= {re.escape(str(layout[3]))}/?$", remotes, re.M)]
+    related = {str(layout[2]) for _, layout in layouts
+               if layout[3].resolve() == checkout or re.search(rf"= {re.escape(str(layout[3]))}/?$", remotes, re.M)}
     choices = [{"build": str(build), "object": str(layout[2]), "recipe": layout[0],
-                "kernel": dotted(kernel_version(layout[3]))} for build, layout in related or layouts]
-    return bool(builds), sorted(choices, key=lambda c: (c["kernel"] != dotted(version), c["object"]))
+                "kernel": dotted(built_version(layout[2], layout[3]))} for build, layout in layouts
+               if every or not related or str(layout[2]) in related]
+    return bool(builds), sorted(choices, key=lambda c: (c["object"] not in related, c["kernel"] != dotted(version),
+                                                        c["object"]))
 
 
-def use_checkout(entries, root, checkout):
+PATH_OPTION = re.compile(r"(-I|-isystem|-iquote|-idirafter|-include|-imacros)?(\.\.?/.*|\.\.?)$")
+
+
+def use_checkout(entries, obj, root, checkout):
     """Point a kernel build's commands at another checkout of the same kernel."""
+    relative = {}
+
+    def remap_relative(argument, directory):
+        # Paths into the object directory lead to generated files, which only the build has.
+        match = PATH_OPTION.fullmatch(argument)
+        if not match:
+            return argument
+        key = (directory, match[2])
+        if key not in relative:
+            real = (Path(directory) / match[2]).resolve()
+            inside_tree = under(real, root.resolve()) and not under(real, obj.resolve())
+            relative[key] = str(checkout / real.relative_to(root.resolve())) if inside_tree else match[2]
+        return (match[1] or "") + relative[key]
+
     trees = {str(root), str(root.resolve())}
     inside = re.compile("(" + "|".join(map(re.escape, sorted(trees, key=len, reverse=True))) + r")(?=/|$)")
     mapped, absent = [], 0
@@ -340,7 +369,8 @@ def use_checkout(entries, root, checkout):
                 continue
         # The compiler is not part of the tree, so leave it alone.
         arguments = [entry["arguments"][0],
-                     *(inside.sub(lambda _: str(checkout), arg) for arg in entry["arguments"][1:])]
+                     *(remap_relative(inside.sub(lambda _: str(checkout), arg), entry["directory"])
+                       for arg in entry["arguments"][1:])]
         mapped.append(dict(entry, file=str(file), arguments=arguments))
     if absent:
         warn(f"{absent} files that the build compiled are not in {checkout}")
@@ -700,7 +730,9 @@ def collect_entries(build, workdir, entries, label, drivers, digests, summary):
             reason = str(error)
             if reason not in summary["errors"]:
                 summary["errors"].append(reason)
-                warn(f"{label}, entry {n}: {reason}")
+                # A kernel build also compiles tools for the build host, which are not worth a warning.
+                if not (label.name == "gen_compile_commands.py" and HOST_COMPILER.search(reason)):
+                    warn(f"{label}, entry {n}: {reason}")
             continue
         summary["drivers"][normalized["arguments"][0]] = driver_info
         summary["entries"].append(normalized)
@@ -798,7 +830,7 @@ def collect_kernel(build, layout, destination, drivers, digests, source=None):
                     generator, drivers, digests, summary)
     raw.unlink()
     if source:
-        summary["entries"] = use_checkout(summary["entries"], root, source)
+        summary["entries"] = use_checkout(summary["entries"], obj, root, source)
     inputs = {"object": str(obj), "root": str(root), "source": str(source) if source else None,
               "config": config,
               "generator": script, "commands": cmd_inputs,
@@ -1242,8 +1274,9 @@ def index(args):
             raise Problem("multiple kernel builds found; pass one object directory as BUILD: "
                           + ", ".join(str(item[2]) for item in layouts))
         layout = (matching or layouts)[0]
-        if source and (kernel_version(layout[3]) or ())[:2] != kernel_version(source)[:2]:
-            raise Problem(f"the build has Linux {dotted(kernel_version(layout[3]) or ('unknown',))}, "
+        built = built_version(layout[2], layout[3]) if source else None
+        if source and (built or ())[:2] != kernel_version(source)[:2]:
+            raise Problem(f"the build has Linux {dotted(built or ('unknown',))}, "
                           f"but {source} is {dotted(kernel_version(source))}; its settings would not fit")
     if set(args.recipe) & kernel_names:
         raise Problem("use --kernel to index the kernel separately")
@@ -1395,14 +1428,18 @@ def resolve(args):
     return 0
 
 
-def resolve_checkout(checkout, choose, result):
+def resolve_checkout(checkout, logical, choose, result):
     """Describe a kernel checkout outside any build, which borrows the settings of one."""
     result.update(source=str(checkout), kernel_root=str(checkout))
+    if any((checkout / name).is_file() for name in (DATABASE, "build/" + DATABASE)):
+        # The checkout has its own compile commands, so clangd needs no help.
+        return
     directory, manifest = current(build_cache(checkout), "kernel")
     kernel = manifest["kernel"] if manifest and manifest["files"] else None
     reason = None
     if kernel and kernel.get("source") == str(checkout) and Path(kernel["object"]).is_dir() and not choose:
-        if (kernel_version(Path(kernel["root"])) or ())[:2] == kernel_version(checkout)[:2]:
+        built = built_version(Path(kernel["object"]), Path(kernel["root"]))
+        if (built or ())[:2] == kernel_version(checkout)[:2]:
             name, summary = next(iter(manifest["recipes"].items()))
             trusted = {}
             safe, _ = check_drivers(summary, trusted)
@@ -1413,11 +1450,8 @@ def resolve_checkout(checkout, choose, result):
                           index_command=["yocto-clangd", "index", kernel["object"], "--kernel",
                                          "--source", str(checkout)])
             return
-        reason = "This checkout moved to another kernel version since it was indexed."
-    elif not kernel and any((checkout / name).is_file() for name in (DATABASE, "build/" + DATABASE)):
-        # The checkout has its own compile commands, so clangd needs no help.
-        return
-    has_builds, choices = kernel_choices(checkout)
+        reason = "This checkout and the build it was indexed with are now different kernel versions."
+    has_builds, choices = kernel_choices(checkout, logical, choose)
     if not has_builds:
         result["reason"] = ("No Yocto build next to this kernel checkout. To use one from elsewhere, run: "
                             f"yocto-clangd index BUILD --kernel --source {shlex.quote(str(checkout))}")
@@ -1442,7 +1476,7 @@ def resolve_file(args, result):
     if build is None:
         checkout = kernel_checkout(real)
         if checkout:
-            resolve_checkout(checkout, args.choices, result)
+            resolve_checkout(checkout, kernel_checkout(path) or checkout, args.choices, result)
         return
     scope, name, root, protected, in_checkout = classify(build, path, real)
     result["protected"] = protected

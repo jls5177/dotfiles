@@ -4,7 +4,8 @@ M.exclude = { ".git", "tmp", "downloads", "sstate-cache", "ccache", "*-downloads
 
 function M.spec(scope, path)
   local info = require("editor.yocto").resolve(path)
-  local cwd, yocto = paths.workspace(path, info.build)
+  -- A kernel checkout may borrow the settings of a build in another workspace; search around the file.
+  local cwd, yocto = paths.workspace(path, not info.source and info.build or nil)
   if scope == "recipe" then
     return info.recipe_root and { cwd = info.recipe_root, yocto = true }
   end

@@ -364,8 +364,9 @@ if marker:
     time.sleep(25)
 entries = [{{'directory': a.d, 'file': {str(source)!r}, 'arguments': [
     {cc.name!r}, '-mabi=lp64', '-nostdinc', '-fconserve-stack', '-I./include',
-    '-I' + {str(root / "include")!r}, '-DOTHER=' + {str(root)!r} + '-old', '-c', {str(source)!r}
+    '-I' + os.path.relpath({str(root / "arch")!r}, a.d), '-I' + {str(root / "include")!r}, '-DOTHER=' + {str(root)!r} + '-old', '-c', {str(source)!r}
 ]}}]
+entries.append(dict(entries[0], arguments=['gcc', '-c', {str(source)!r}]))
 Path(a.o).write_text(json.dumps(entries))
 """)
         return obj, cmd, source, header
@@ -393,7 +394,7 @@ Path(a.o).write_text(json.dumps(entries))
         self.assertEqual((r["state"], r["build"], r["source"], r["protected"]),
                          ("missing", str(self.build), str(checkout), False))
         self.assertEqual(r["index_command"][1:], ["index", str(obj), "--kernel", "--source", str(checkout)])
-        self.run_tool(*r["index_command"][1:])
+        self.assertEqual(self.run_tool(*r["index_command"][1:]).stderr, "", "host tools caused a warning")
         for name in ("drivers/demo.c", "drivers/new.c", "include/demo.h"):
             r = self.resolve(checkout / name)
             self.assertEqual((r["state"], r["scope"], r["kernel_root"]), ("ok", "kernel", str(checkout)))
@@ -401,6 +402,7 @@ Path(a.o).write_text(json.dumps(entries))
         self.assertEqual((entry["file"], entry["directory"]), (str(checkout / "drivers/demo.c"), str(obj)))
         self.assertIn("-I./include", entry["arguments"], "generated headers come from the build")
         self.assertIn(f"-I{checkout}/include", entry["arguments"])
+        self.assertIn(f"-I{checkout}/arch", entry["arguments"], "a relative path still leads to the build's tree")
         self.assertIn(f"-DOTHER={kernel}-old", entry["arguments"], "a longer name was rewritten")
         self.assertIn(str(self.build), entry["arguments"][0])
         self.assertEqual(sorted(checkout.rglob("*")), files, "the checkout was changed")
@@ -440,10 +442,32 @@ Path(a.o).write_text(json.dumps(entries))
         self.assertEqual((r["state"], r["build"], r["choices"]), ("ok", str(first.parent / "newer"), []))
         again = json.loads(self.run_tool("resolve", "--choices", "--json", checkout / "drivers/demo.c").stdout)
         self.assertEqual(len(again["choices"]), 2)
+        shutil.rmtree(self.cache)
+        write(checkout / ".git/config", f'[remote "origin"]\n\turl = {objects[1][1]}\n')
+        r = self.resolve(checkout / "drivers/demo.c")
+        self.assertEqual((r["build"], r["choices"]), (str(first.parent / "newer"), []), "cloned from this build")
+        again = json.loads(self.run_tool("resolve", "--choices", "--json", checkout / "drivers/demo.c").stdout)
+        self.assertEqual([c["kernel"] for c in again["choices"]], ["6.1.99", "6.1.51"])
+        self.run_tool("index", objects[1][0], "--kernel", "--source", checkout)
         shutil.rmtree(objects[1][0])
-        self.assertEqual(self.resolve(checkout / "drivers/demo.c")["state"], "missing", "its build is gone")
-        write(checkout / ".git/config", f'[remote "origin"]\n\turl = {objects[0][1]}\n')
-        self.assertEqual(self.resolve(checkout / "drivers/demo.c")["build"], str(first), "cloned from this build")
+        r = self.resolve(checkout / "drivers/demo.c")
+        self.assertEqual((r["state"], r["build"]), ("missing", str(first)), "its build is gone")
+
+        # The build uses this very tree, which then moves to another version without a rebuild.
+        write(objects[0][0] / "include/config/kernel.release", "6.1.51-demo\n")
+        self.run_tool("index", objects[0][0], "--kernel", "--source", checkout)
+        self.set_version(objects[0][1], "6.18.0")
+        self.assertEqual(self.resolve(checkout / "drivers/demo.c")["state"], "ok", "still what was built")
+        self.set_version(checkout, "6.18.0")
+        self.assertNotEqual(self.resolve(checkout / "drivers/demo.c")["build"], str(first))
+        self.set_version(checkout, "6.1.51")
+        database = write(checkout / "compile_commands.json", "[]")
+        self.assertEqual(self.resolve(checkout / "drivers/demo.c")["state"], "none", "its own commands come first")
+        database.unlink()
+
+        link = first.parents[1] / "linked"
+        link.symlink_to(self.make_checkout("elsewhere/linked tree"), target_is_directory=True)
+        self.assertEqual(self.resolve(link / "drivers/demo.c")["state"], "missing", "found through the link")
         own = self.make_checkout("workspace one/configured")
         write(own / "compile_commands.json", "[]")
         self.assertEqual(self.resolve(own / "drivers/demo.c")["state"], "none")

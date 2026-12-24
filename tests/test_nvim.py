@@ -356,6 +356,11 @@ class NeovimTests(Profile):
           same(index, { { "index", "/b/two/obj", "--kernel", "--source", root .. "/ws/linux", "--json" } })
           assert(client(buf).id ~= first and client(built).id == first, "the two kernels shared or replaced a clangd")
           same(client(buf).config.root_dir, root .. "/ws/linux")
+          vim.fn.mkdir(root .. "/elsewhere/linux/.git", "p")
+          local resolve = yocto.resolve
+          yocto.resolve = function() return { state = "ok", source = root .. "/elsewhere/linux", build = root .. "/ws/build/one" } end
+          same(require("editor.search").spec("workspace", root .. "/elsewhere/linux/a.c").cwd, root .. "/elsewhere/linux")
+          yocto.resolve = resolve
           labels = nil
           vim.cmd("YoctoIndex!")
           assert(vim.wait(5000, function() return labels end), "! did not ask again")

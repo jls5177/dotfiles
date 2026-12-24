@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -13,6 +14,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import uuid
@@ -23,6 +25,9 @@ FORMAT = 1
 DATABASE = "compile_commands.json"
 RECIPE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]*\Z")
 DRIVER_GLOBS = ",*?[]{}\\\r\n"
+SHARD_NAME = re.compile(r"(.+)\.[0-9a-fA-F]{16}\.idx\Z")
+SHARD_DIR = Path(".cache/clangd/index")
+LINK_FALLBACK = {errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP, errno.ENOSYS}
 # Only driver errors reproduced with real clangd belong here.
 DROP_FLAGS = {
     "-mabi=lp64": "Clang 23 rejects GCC's AArch64 ABI spelling; LP64 is already the default.",
@@ -210,12 +215,26 @@ def metadata(path):
         return None
 
 
-def input_file(path):
+def input_file(path, first_line=False):
     before = metadata(path)
-    data = path.read_bytes()
+    with path.open("rb") as source:
+        data = source.readline() if first_line else source.read()
     if before != metadata(path):
         raise Problem(f"input changed while reading: {path}; retry when the build is idle")
     return data, [before, hashlib.sha256(data).hexdigest()]
+
+
+def input_changed(path, previous, actual, first_line=False):
+    if previous is None:
+        return actual is not None
+    if actual == previous[0]:
+        return False
+    if actual is None:
+        return True
+    try:
+        return input_file(path, first_line)[1][1] != previous[1]
+    except (FileNotFoundError, NotADirectoryError, Problem):
+        return True
 
 
 def checkout_input(build, recipe):
@@ -494,14 +513,7 @@ def kernel_cmds(obj, hashes=False):
                 before = metadata(Path(path))
                 if before is None:
                     continue
-                if hashes:
-                    with open(path, "rb") as source:
-                        digest = hashlib.sha256(source.readline()).hexdigest()
-                    if before != metadata(Path(path)):
-                        raise Problem(f"kernel input changed while reading: {path}")
-                    result[path] = [before, digest]
-                else:
-                    result[path] = before
+                result[path] = input_file(Path(path), first_line=True)[1] if hashes else before
     return result
 
 
@@ -581,10 +593,11 @@ def changed_recipe_inputs(build, recipe, summary):
     if checkout_input(build, recipe) != summary["checkout"]:
         return "Devtool checkout appeared, changed, or was removed."
     for path, info in summary["databases"].items():
-        actual = metadata(Path(path))
+        path = Path(path)
+        actual = metadata(path)
         if actual is None:
             return "An input compilation database was removed."
-        if actual != info[0]:
+        if input_changed(path, info, actual):
             return "An input compilation database changed."
     return None
 
@@ -592,14 +605,19 @@ def changed_recipe_inputs(build, recipe, summary):
 def kernel_state(build, manifest, trusted=None):
     inputs = manifest["kernel"]
     obj, root = Path(inputs["object"]), Path(inputs["root"])
-    if metadata(obj / ".config") != inputs["config"][0]:
+    config = obj / ".config"
+    generator = root / "scripts/clang-tools/gen_compile_commands.py"
+    if input_changed(config, inputs["config"], metadata(config)):
         return "The kernel object directory or .config changed."
-    if metadata(root / "scripts/clang-tools/gen_compile_commands.py") != inputs["generator"][0]:
+    if input_changed(generator, inputs["generator"], metadata(generator)):
         return "The kernel compile command generator changed."
-    if any(metadata(obj / name) != (info[0] if info else None)
+    if any(input_changed(obj / name, info, metadata(obj / name))
            for name, info in inputs["headers"].items()):
         return "Generated kernel configuration headers changed."
-    if kernel_cmds(obj) != {path: info[0] for path, info in inputs["commands"].items()}:
+    previous, actual = inputs["commands"], kernel_cmds(obj)
+    if previous.keys() != actual.keys() or any(
+            input_changed(Path(path), info, actual[path], first_line=True)
+            for path, info in previous.items()):
         return "Kernel build commands changed."
     recipe, summary = next(iter(manifest["recipes"].items()))
     if checkout_input(build, recipe) != summary["checkout"]:
@@ -609,7 +627,7 @@ def kernel_state(build, manifest, trusted=None):
     return None
 
 
-def merge_database(destination, recipes):
+def merge_database(recipes):
     by_file = {}
     duplicates = {}
     for recipe, details in sorted(recipes.items()):
@@ -621,9 +639,68 @@ def merge_database(destination, recipes):
                 duplicates[file].append(recipe)
                 continue
             by_file[file] = recipe, entry
-    json_write(destination / DATABASE, [entry for _, entry in sorted(by_file.values(),
-                                                                     key=lambda item: item[1]["file"])])
-    return duplicates, len(by_file)
+    return {file: entry for file, (_, entry) in sorted(by_file.items())}, duplicates
+
+
+def driver_identities(recipes):
+    identities = {}
+    for _, recipe in sorted(recipes.items()):
+            for path, info in recipe["drivers"].items():
+                identities.setdefault(path, []).append(info[:2])
+    return identities
+
+
+def copy_shard(path, target):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return False
+            with target.open("xb") as out:
+                shutil.copyfileobj(source, out)
+    return True
+
+
+def reuse_shards(previous, destination, entries, recipes, old_manifest):
+    cache = previous / SHARD_DIR
+    if any(p.is_symlink() for p in (cache, cache.parent, cache.parent.parent)):
+            return 0
+    if not cache.is_dir():
+            return 0
+
+    old = {entry["file"]: entry for entry in json_read(previous / DATABASE)}
+    old_drivers = driver_identities(old_manifest["recipes"])
+    new_drivers = driver_identities(recipes)
+    changed = {Path(file).name for file in old.keys() | entries.keys()
+                   if old.get(file) != entries.get(file)}
+    for file, entry in entries.items():
+            driver = entry["arguments"][0]
+            if new_drivers.get(driver) != old_drivers.get(driver):
+                changed.add(Path(file).name)
+
+    target = destination / SHARD_DIR
+    target.mkdir(parents=True)
+    reused = 0
+    with os.scandir(cache) as scan:
+            for item in scan:
+                match = SHARD_NAME.fullmatch(item.name)
+                if not match or match[1] in changed or not item.is_file(follow_symlinks=False):
+                    continue
+                out = target / item.name
+                try:
+                    # clangd replaces shards by rename; it does not modify the shared inode.
+                    try:
+                        os.link(item.path, out, follow_symlinks=False)
+                    except OSError as error:
+                        if error.errno not in LINK_FALLBACK:
+                            raise
+                        if not copy_shard(item.path, out):
+                            continue
+                except OSError as error:
+                    if error.errno in (errno.ENOENT, errno.ELOOP):
+                        continue  # The old shard disappeared or was replaced during the snapshot.
+                    raise
+                reused += 1
+    return reused
 
 
 def render(result, args):
@@ -637,7 +714,8 @@ def render(result, args):
             for scope, item in result["scopes"].items():
                 print(f"{scope}: {item['state']}" + (f" — {item['reason']}" if item["reason"] else ""))
                 if "files" in item:
-                    print(f"  {item['files']} files, {item['rejected']} rejected commands")
+                    print(f"  {item['files']} files, {item['rejected']} rejected commands, "
+                          f"{item['reused_shards']} cached index shards reused")
                     for file, owners in sorted(item["duplicates"].items()):
                         print(f"  duplicate: {file} ({', '.join(owners)}; kept first)")
 
@@ -645,17 +723,17 @@ def render(result, args):
 def retained_recipes(cache, scope, replaced):
     directory, manifest = current(cache, scope)
     if not manifest:
-        return {}, None
+        return {}, None, None
     recipes = {}
     for name, summary in manifest["recipes"].items():
         if name in replaced:
             continue
         recipes[name] = dict(summary, entries=json_read(directory / "recipes" / f"{name}.json"))
-    return recipes, manifest
+    return recipes, manifest, directory
 
 
 def write_scope(cache, scope, build, names, work, layout=None):
-    recipes, previous = retained_recipes(cache, scope, names)
+    recipes, previous, previous_dir = retained_recipes(cache, scope, names)
     if layout:
         recipes = {}
     clean_generations(cache, scope)
@@ -695,10 +773,16 @@ def write_scope(cache, scope, build, names, work, layout=None):
         for name, summary in recipes.items():
             json_write(destination / "recipes" / f"{name}.json", summary["entries"])
         sync_directory(destination / "recipes")
-        duplicates, count = merge_database(destination, recipes)
+        entries, duplicates = merge_database(recipes)
+        count = len(entries)
+        json_write(destination / DATABASE, list(entries.values()))
+        reused = 0
+        if count and previous_dir:
+            reused = reuse_shards(previous_dir, destination, entries, recipes, previous)
         result = {"state": "indexed" if count else "not-indexable",
                   "reason": None if count else "; ".join(sorted(set(failures.values()))),
-                  "files": count, "rejected": rejected, "duplicates": duplicates}
+                  "files": count, "rejected": rejected, "duplicates": duplicates,
+                  "reused_shards": reused}
         if count or previous or failures:
             remembered_failures = dict(previous["failures"]) if previous else {}
             for name in names:

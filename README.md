@@ -283,7 +283,8 @@ pass the desired kernel object directory with `--kernel`.
 
 The tool never runs BitBake or a compiler and writes only to its own cache
 under `${XDG_CACHE_HOME:-~/.cache}/yocto-clangd`. Re-index after a build or
-devtool change; publishing replaces that scope's clangd index. For manual
+devtool change; publishing carries over clangd shards except for new, removed
+or changed compile commands. clangd validates its own shard format. For manual
 clangd use, take `--compile-commands-dir` from `database_dir` and
 `--query-driver` from the comma-joined exact paths in `query_drivers`. Use only
 trusted builds: clangd can execute those compiler paths, and `--kernel` runs

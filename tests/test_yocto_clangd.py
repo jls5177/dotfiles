@@ -158,6 +158,37 @@ class YoctoClangdTests(unittest.TestCase):
         db.unlink()
         self.assertIn("removed", self.resolve(source)["reason"])
 
+    def test_refresh_preserves_only_unchanged_shards(self):
+        _, source, db, _, entries = self.make_recipe()
+        _, other, other_db, _, other_entries = self.make_recipe("phosphor-logging")
+        kept = other.with_name("other.cpp")
+        other.rename(kept)
+        other_entries[0]["file"] = str(kept)
+        write(other_db, json.dumps(other_entries))
+        self.index("bmcweb", "phosphor-logging")
+        previous = Path(self.resolve(source)["database_dir"]) / ".cache/clangd/index"
+        suffix = ".12345678ABCDEF01.idx"
+        changed = write(previous / (source.name + suffix), "stale")
+        stable = write(previous / (kept.name + suffix), "reused")
+        inode = stable.stat().st_ino
+        header = write(previous / ("header.h" + suffix), "header")
+        write(previous / "temporary.idx", "not a shard")
+        (previous / ("evil.cpp" + suffix)).symlink_to(stable)
+
+        # Recreating a byte-identical database changes metadata, not its commands.
+        new_db = write(db.with_suffix(".new"), db.read_text())
+        new_db.replace(db)
+        self.assertEqual(self.resolve(source)["state"], "ok")
+        self.assertEqual(self.status()["recipes"]["bmcweb"]["state"], "indexed")
+        entries[0]["arguments"].insert(1, "-DNEW_FLAGS")
+        write(db, json.dumps(entries))
+        self.index("bmcweb")
+        current = Path(self.resolve(source)["database_dir"]) / ".cache/clangd/index"
+        self.assertEqual({p.name for p in current.iterdir()}, {stable.name, header.name})
+        self.assertEqual((current / stable.name).stat().st_ino, inode)
+        self.assertNotIn(changed.name, {p.name for p in current.iterdir()})
+        self.assertEqual(self.resolve(kept)["state"], "ok")
+
     def test_rejects_unapproved_compilers_and_replacement_symlinks(self):
         _, source, db, cc, entries = self.make_recipe()
         _, _, _, other, _ = self.make_recipe("phosphor-logging")
@@ -248,6 +279,14 @@ Path(a.o).write_text(json.dumps(entries))
         self.assertIn("-nostdinc", args)
         self.assertIn("-fconserve-stack", args)
         self.assertNotEqual(r["database_dir"], self.resolve(user)["database_dir"])
+        index = Path(r["database_dir"]) / ".cache/clangd/index"
+        shard = write(index / (source.name + ".12345678ABCDEF01.idx"), "kernel")
+        inode = shard.stat().st_ino
+        write(cmd, "command line\nnew dependency listing\n")
+        self.assertEqual(self.resolve(header)["state"], "ok")
+        self.run_tool("index", obj, "--kernel")
+        current = Path(self.resolve(header)["database_dir"]) / ".cache/clangd/index"
+        self.assertEqual((current / shard.name).stat().st_ino, inode)
         write(cmd, "different command\n")
         self.assertEqual(self.resolve(header)["state"], "stale")
         self.assertEqual(self.status()["scopes"]["kernel"]["state"], "stale")

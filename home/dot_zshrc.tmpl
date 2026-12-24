@@ -86,6 +86,10 @@ source $ZSH/oh-my-zsh.sh
 
 # Preferred editor for local and remote sessions
 export EDITOR='vim'
+if (( $+commands[nvim] )); then
+  export EDITOR=nvim
+  [[ -o interactive ]] && alias vim=nvim
+fi
 
 {{ if eq $email "simoju@amazon.com" }}
 # add Toolbox bin to the path

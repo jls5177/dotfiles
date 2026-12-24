@@ -27,12 +27,38 @@ brew "glow"
 brew "moreutils"
 brew "mosh"
 brew "p7zip"
+brew "tmux"
 
 # --- Search / data wrangling ---
 brew "ripgrep"       # Fast grep replacement
 brew "jq"            # JSON processor
 brew "yq"            # YAML/XML/TOML processor
 brew "dasel"         # Query/update JSON, YAML, TOML, XML
+brew "fd"
+brew "fzf"
+
+# --- Editor ---
+brew "neovim"
+brew "lazygit"
+brew "tree-sitter-cli"
+brew "llvm"          # clangd
+brew "bash-language-server"
+brew "gopls"
+brew "lua-language-server"
+brew "marksman"
+brew "pyright"
+brew "rust-analyzer"
+brew "vscode-langservers-extracted"
+brew "yaml-language-server"
+brew "dtc"
+brew "gofumpt"
+brew "goimports"
+brew "golangci-lint"
+brew "markdownlint-cli2"
+brew "prettier"
+brew "ruff"
+brew "shfmt"
+brew "stylua"
 
 # --- Languages, runtimes & build ---
 brew "go"            # Go toolchain

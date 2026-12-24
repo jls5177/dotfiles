@@ -14,6 +14,9 @@ end
 fish_add_path --path --move $HOME/bin $HOME/.local/bin $HOME/scripts
 fish_add_path --path --append $HOME/go/bin $HOME/.cargo/bin $HOME/.config/depot_tools{{ if ne (includeTemplate "is-arch" .) "true" }} $HOME/.fzf/bin{{ end }}
 set -gx EDITOR vim
+if command -q nvim
+    set -gx EDITOR nvim
+end
 set -gx GOPROXY goproxy.io,direct
 set -gx JAVA_TOOLS_OPTIONS -Dlog4j2.formatMsgNoLookups=true
 set -gx PYENV_ROOT $HOME/.pyenv

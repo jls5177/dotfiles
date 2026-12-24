@@ -32,6 +32,7 @@ local function helper()
     end
   end
 end
+M.helper = helper
 
 function M.resolve(path)
   local cmd = helper()
@@ -282,9 +283,13 @@ function M.setup(server, opts)
 end
 
 function M.index(buf)
+  if vim.bo[buf].filetype == "dts" then
+    vim.notify("Device trees don't need an index. Use gf on an include, or search with Space s w and Space s k.")
+    return
+  end
   local info = M.resolve(vim.api.nvim_buf_get_name(buf))
   if not info.build or not info.index_command or #info.index_command == 0 then
-    vim.notify("Yocto clangd: no index command for this file", vim.log.levels.WARN)
+    vim.notify("Only C and C++ source inside a Yocto build can be indexed", vim.log.levels.WARN)
     return
   end
   local key = info.build .. "\n" .. info.scope

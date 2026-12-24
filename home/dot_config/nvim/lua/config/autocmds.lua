@@ -19,5 +19,6 @@ vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave", "FocusLost", "InsertEnter"
 
 require("editor.protect").setup()
 require("editor.recipes").setup()
+require("editor.sources").setup()
 require("editor.yocto").command()
 require("editor.sourcegraph").setup()

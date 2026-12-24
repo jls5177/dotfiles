@@ -4,6 +4,9 @@ return {
   {
     "ibhagwan/fzf-lua",
     keys = {
+      { "<leader><space>", false },
+      { "<leader>/", false },
+      { "<leader>sg", false },
       { "<leader>ff", false },
       { "<leader>sw", false, mode = { "n", "x" } },
       { "<leader>sk", false },
@@ -21,7 +24,7 @@ return {
       return keys
     end,
   },
-  { "folke/snacks.nvim", keys = { { "<leader>e", false } } },
+  { "folke/snacks.nvim", keys = { { "<leader>e", false }, { "<leader>fe", false } } },
   {
     "nvim-treesitter/nvim-treesitter",
     build = function()
@@ -49,6 +52,9 @@ return {
       opts.install_dir = require("editor.lock").parser_dir(vim.fn.stdpath("data") .. "/lazy")
       if vim.env.DOTFILES_NVIM_CHECK == "1" or vim.env.DOTFILES_PLUGIN_SYNC == "1" then
         opts.ensure_installed = {}
+      else
+        opts.ensure_installed = opts.ensure_installed or {}
+        vim.list_extend(opts.ensure_installed, { "bitbake", "devicetree" })
       end
     end,
   },

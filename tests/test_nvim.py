@@ -461,7 +461,7 @@ class NeovimTests(Profile):
           local current = vim.api.nvim_buf_get_name(0)
           same(search.spec("workspace", current).cwd, root .. "/project")
           same(search.spec("recipe", current).cwd, root .. "/project/build/demo/workspace/sources/one")
-          same(search.spec("kernel", current).cwd, root .. "/project/kernel")
+          search.kernel(current, function(kernel) same(kernel, root .. "/project/kernel") end)
           local captured
           package.loaded["fzf-lua"] = {
             files = function(opts) captured = opts end,
@@ -491,6 +491,133 @@ class NeovimTests(Profile):
           same(vim.bo.filetype, "dts")
           require("editor.recipes").jump()
           assert(vim.api.nvim_buf_get_name(0):match("/a%.dtsi$"))
+        """)
+
+    def test_layer_device_trees_use_the_unpacked_kernel(self):
+        shared = "ws/build/{}/tmp/work-shared/{}/kernel-source/"
+        self.file("ws/build/one/conf/local.conf")
+        for path in ("arch/arm/boot/dts/soc/soc.dtsi", "include/dt-bindings/gpio/chip.h", "include/other/chip.h"):
+            self.file(shared.format("one", "m1") + path)
+        self.file("ws/meta/dts/board.dts", '#include "near.dtsi"\n#include "soc.dtsi"\n'
+                                           '#include <dt-bindings/gpio/chip.h>\n#include "missing.dtsi"\n')
+        self.file("ws/meta/dts/near.dtsi")
+        self.file(shared.format("two", "m2") + "arch/arm/boot/dts/soc/soc.dtsi")
+        self.lua("""
+          require("config.autocmds")
+          root = vim.uv.fs_realpath(root)
+          require("editor.yocto").resolve = function() return { state = "none" } end
+          local messages, choices, picked = {}, nil, nil
+          vim.notify = function(message) messages[#messages + 1] = message end
+          vim.ui.select = function(items, _, done) choices = items; done(items[#items]) end
+          local kernel = root .. "/ws/build/one/tmp/work-shared/m1/kernel-source"
+          local function jump(line)
+            open("ws/meta/dts/board.dts")
+            vim.api.nvim_win_set_cursor(0, {line, 0})
+            require("editor.recipes").jump()
+            return vim.api.nvim_buf_get_name(0)
+          end
+          same(jump(1), root .. "/ws/meta/dts/near.dtsi")
+          same(jump(2), kernel .. "/arch/arm/boot/dts/soc/soc.dtsi")
+          same(jump(3), kernel .. "/include/dt-bindings/gpio/chip.h")
+          jump(4)
+          same(messages[#messages], "No missing.dtsi found")
+          package.loaded["fzf-lua"] = { live_grep = function(opts) picked = opts.cwd end }
+          open("ws/meta/dts/board.dts")
+          require("editor.search").open("kernel")
+          same(picked, kernel)
+          assert(not choices, "one kernel needs no choice")
+          vim.fn.mkdir(root .. "/ws/build/two/conf", "p")
+          require("editor.search").open("kernel")
+          same(#choices, 2)
+          same(picked, root .. "/ws/build/two/tmp/work-shared/m2/kernel-source")
+          jump(2)
+          same(#choices, 2)
+          open("ws/meta/dts/board.dts")
+          require("editor.yocto").index(0)
+          assert(messages[#messages]:find("Device trees don't need an index", 1, true))
+        """)
+
+    def test_patched_sources_are_listed_searched_and_opened_as_real_files(self):
+        work = "ws/build/one/tmp/work/arm-oe-linux/"
+        self.file("ws/build/one/conf/local.conf")
+        for path in ("app/1.0/git/src/main.c", "app/1.0/build/generated.c", "app/1.0/git/.pc/main.c",
+                     "loose/1.0/tool.c", "loose/1.0/temp/log.c"):
+            self.file(work + path, "needle\n")
+        self.file("ws/meta/a.bb")
+        helper = self.base / "yocto-clangd"
+        helper.symlink_to(ROOT / "home/scripts/executable_yocto-clangd")
+        self.env["XDG_CACHE_HOME"] = str(self.base / "cache")
+        self.lua("""
+          root = vim.uv.fs_realpath(root)
+          vim.g.yocto_clangd_cmd = root .. "/yocto-clangd"
+          require("config.autocmds")
+          local opts
+          package.loaded["fzf-lua"] = { files = function(o) opts = o end, live_grep = function(o) opts = o end }
+          local function run(command)
+            local result = vim.system({ "sh", "-c", command }, { cwd = opts.cwd, text = true }):wait()
+            return result.stdout
+          end
+          local function ask(action)
+            opts = nil
+            open("ws/meta/a.bb")
+            require("editor.sources")[action]()
+            assert(vim.wait(10000, function() return opts end), "picker did not open")
+            for _, bare in ipairs({ "%s%-0", "%s%-%-%s", "%s%-%-hidden" }) do
+              assert(not (opts.raw_cmd or opts.cmd):match(bare), "fzf-lua would rewrite " .. bare)
+            end
+          end
+          ask("files")
+          local files = vim.split(vim.trim(run(opts.raw_cmd)), "\\n")
+          table.sort(files)
+          same(files, { "app/src/main.c", "loose/tool.c" })
+          ask("grep")
+          local hits = run(opts.cmd .. " needle")
+          assert(hits:find("app/src/main.c", 1, true) and not hits:find("generated", 1, true), hits)
+          for path, target in pairs({ ["app/src/main.c"] = "app/1.0/git/src/main.c", ["loose/tool.c"] = "loose/1.0/tool.c" }) do
+            vim.cmd.edit(opts.cwd .. "/" .. path)
+            same(vim.api.nvim_buf_get_name(0), root .. "/ws/build/one/tmp/work/arm-oe-linux/" .. target)
+            assert(not vim.bo.modifiable, "disposable source was editable")
+          end
+        """)
+
+    def test_compatible_string_opens_its_driver(self):
+        kernel = "linux/"
+        self.file(kernel + "Kbuild")
+        self.file(kernel + "drivers/i2c/i2c-chip.c", '/* "acme,chip-i2c" */\nid = {\n\t{ .compatible = "acme,chip-i2c" },\n};\n')
+        self.file(kernel + "drivers/leds/leds.c", '\t{ .compatible = "gpio-leds" },\n')
+        self.file(kernel + "arch/mips/board.c", '\t{ .compatible = "gpio-leds" },\n\t{ .compatible = "acme,soc" },\n')
+        self.file(kernel + "drivers/clk/a.c", 'CLK_OF_DECLARE(a, "fixed-clock", setup);\n')
+        self.file(kernel + "drivers/clk/b.c", '{ .compatible = "fixed-clock" },\n{ .compatible = "fixed-clock" },\n')
+        self.file(kernel + "arch/arm/boot/dts/board.dts",
+                  'compatible = "acme,chip-i2c";\ncompatible = "acme,new-i2c",\n\t"acme,chip-i2c";\n'
+                  'compatible = "gpio-leds";\ncompatible = "acme,soc";\ncompatible = "fixed-clock";\n'
+                  'compatible = "acme.chip-i2c";\nstatus;\n')
+        self.lua("""
+          require("config.autocmds")
+          root = vim.uv.fs_realpath(root)
+          require("editor.yocto").resolve = function() return { state = "none" } end
+          local message, choices
+          vim.notify = function(text) message = text end
+          vim.ui.select = function(items) choices = items end
+          local function go(line, column)
+            message, choices = nil, nil
+            open("linux/arch/arm/boot/dts/board.dts")
+            vim.api.nvim_win_set_cursor(0, {line, column or 0})
+            vim.api.nvim_feedkeys("gd", "mx", false)
+            return vim.api.nvim_buf_get_name(0):sub(#root + 8) .. ":" .. vim.api.nvim_win_get_cursor(0)[1]
+          end
+          same(go(1, 18), "drivers/i2c/i2c-chip.c:3")
+          vim.cmd.normal({ args = { vim.keycode("<C-o>") }, bang = true })
+          assert(vim.api.nvim_buf_get_name(0):match("/board%.dts$"), "Ctrl-o did not return")
+          same(go(2), "drivers/i2c/i2c-chip.c:3")
+          go(2, 18)
+          assert(message:find("No driver for acme,new-i2c", 1, true))
+          same(go(4), "drivers/leds/leds.c:1")
+          same(go(5), "arch/mips/board.c:2")
+          go(6)
+          same(#choices, 2)
+          go(7)
+          assert(message:find("No driver", 1, true), "the dot was treated as a wildcard")
         """)
 
     def test_copilot_modes_number_events_and_write_only_clipboard(self):

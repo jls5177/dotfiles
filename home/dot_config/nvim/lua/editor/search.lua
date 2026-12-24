@@ -7,15 +7,13 @@ function M.spec(scope, path)
   local cwd, yocto = paths.workspace(path, info.build)
   if scope == "recipe" then
     return info.recipe_root and { cwd = info.recipe_root, yocto = true }
-  elseif scope == "kernel" then
-    return info.kernel_root and { cwd = info.kernel_root, yocto = true }
   end
   return { cwd = cwd, yocto = yocto, workspace = yocto }
 end
 
 function M.rg_args(spec, files, devtool)
   local args = files and { "--files" }
-    or { "--column", "--line-number", "--no-heading", "--color=always", "--smart-case" }
+    or { "--no-messages", "--column", "--line-number", "--no-heading", "--color=always", "--smart-case" }
   vim.list_extend(args, { "--hidden", "--glob", "!.git" })
   if spec.yocto then
     for _, name in ipairs(M.exclude) do
@@ -30,12 +28,46 @@ function M.rg_args(spec, files, devtool)
   return args
 end
 
+-- Call done(root) with the kernel source for file: its own, or one unpacked by the workspace's builds.
+function M.kernel(file, done)
+  local own = require("editor.yocto").resolve(file).kernel_root
+  local checkout = vim.fs.root(file, "Kbuild")
+  if own or (checkout and paths.isdir(checkout .. "/drivers")) then
+    done(own or checkout)
+    return
+  end
+  local kernels, root = paths.kernels(file)
+  if #kernels > 1 then
+    vim.ui.select(kernels, {
+      prompt = "Kernel source",
+      format_item = function(path) return path:sub(#root + 2) end,
+    }, function(path)
+      if path then
+        done(path)
+      end
+    end)
+  elseif kernels[1] then
+    done(kernels[1])
+  else
+    vim.notify("No unpacked kernel source found; build the kernel recipe first", vim.log.levels.WARN)
+  end
+end
+
 function M.open(scope, files)
-  local spec = M.spec(scope, vim.api.nvim_buf_get_name(0))
+  local file = vim.api.nvim_buf_get_name(0)
+  if scope == "kernel" then
+    M.kernel(file, function(root) M.run(scope, { cwd = root, yocto = true }, files) end)
+    return
+  end
+  local spec = M.spec(scope, file)
   if not spec then
     vim.notify("No Yocto " .. scope .. " source directory for this file", vim.log.levels.WARN)
     return
   end
+  M.run(scope, spec, files)
+end
+
+function M.run(scope, spec, files)
   local args = M.rg_args(spec, files)
   local function quote(list)
     return table.concat(vim.tbl_map(function(arg)

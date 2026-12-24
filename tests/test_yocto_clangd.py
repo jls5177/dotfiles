@@ -424,5 +424,54 @@ Path(a.o).write_text(json.dumps(entries))
         self.assertEqual(set(current.parent.glob(".kernel-*")), {Path(previous), current})
 
 
+    def test_sources_links_each_recipe_to_its_patched_source(self):
+        work = self.build / "tmp/work"
+        arm, other = work / "arm-poky-linux", work / "mips-poky-linux"
+        layouts = {
+            "from-git": "1.0/git/main.c", "tarball": "2.1/tarball-2.1/main.c", "new-git": "1/sources-unpack/git/main.c",
+            "local": "1/sources/main.c", "custom": "1/src/main.c",
+        }
+        for recipe, path in layouts.items():
+            write(arm / recipe / path)
+            write(arm / recipe / path.split("/")[0] / "image/usr/bin/output")
+        write(arm / "tarball/2.1/sources-unpack/fix.patch")
+        write(other / "from-git/1.0/git/main.c")
+        flat = arm / "flat/1"
+        for name in ("tool name.c", "build/x.o", "temp/log", "autom4te.cache/a", "tool.o"):
+            write(flat / name)
+        write(flat / "tool").write_bytes(b"\x7fELFbinary")
+        for path in ("zlib-native/1/git/a.c", "restored-from-cache/1/temp/log", "image/1/rootfs/etc/x",
+                     "libgcc/1/gcc-14/x"):
+            write(arm / path)
+        checkout = write(self.build / "workspace/sources/from-git/main.c").parent
+
+        def publish():
+            result = json.loads(self.run_tool("sources", self.build, "--json").stdout)
+            listed = Path(result["list"]).read_bytes().decode().split("\0")[:-1]
+            return Path(result["directory"]), result["recipes"], listed
+
+        farm, recipes, listed = publish()
+        self.assertEqual(recipes, sorted([*layouts, "flat"]))
+        self.assertEqual((farm / "from-git").resolve(), checkout.resolve())
+        for recipe in set(layouts) - {"from-git"}:
+            self.assertEqual((farm / recipe / "main.c").resolve(), (arm / recipe / layouts[recipe]).resolve())
+        self.assertEqual([p.name for p in (farm / "flat").iterdir()], ["tool name.c"])
+        self.assertIn("flat/tool name.c", listed)
+
+        # Refreshing follows changes and never removes anything outside the link directory.
+        shutil.rmtree(checkout)
+        shutil.rmtree(arm / "local")
+        (flat / "tool name.c").rename(flat / "renamed.c")
+        farm, recipes, _ = publish()
+        self.assertNotIn("local", recipes)
+        self.assertFalse(os.path.lexists(farm / "local"))
+        self.assertEqual((farm / "from-git").resolve(), (arm / "from-git/1.0/git").resolve())
+        self.assertEqual([p.name for p in (farm / "flat").iterdir()], ["renamed.c"])
+        shutil.rmtree(flat)
+        publish()
+        self.assertFalse((farm / "flat").exists())
+        self.assertTrue((arm / "custom/1/src/main.c").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

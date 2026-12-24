@@ -28,9 +28,12 @@ local function run()
     return vim.fn.maparg(lhs, mode, false, true)
   end
   local expected = {
-    n = { ["<Space>e"] = "Workspace file tree", ["<Space>ff"] = "Workspace files",
+    n = { ["<Space>e"] = "Workspace file tree", ["<Space>fe"] = "Workspace file tree",
+      ["<Space>ff"] = "Workspace files", ["<Space><Space>"] = "Workspace files",
+      ["<Space>/"] = "Search workspace", ["<Space>sg"] = "Search workspace",
       ["<Space>sw"] = "Search workspace", ["<Space>sr"] = "Search recipe",
-      ["<Space>sk"] = "Search kernel", ["<Space>sb"] = "Recipe appends",
+      ["<Space>fp"] = "Patched source files (all recipes)", ["<Space>fP"] = "Patched source tree (all recipes)",
+      ["<Space>sp"] = "Search patched sources (all recipes)", ["<Space>sk"] = "Search kernel", ["<Space>sb"] = "Recipe appends",
       ["<Space>sX"] = "Sourcegraph word", ["<Space>sQ"] = "Sourcegraph query",
       ["<Space>ua"] = "Cycle Copilot mode", ["<Space>sJ"] = "Search and Replace",
       gf = "Jump to include or class", ["<C-h>"] = "Navigate left split or pane",
@@ -64,7 +67,7 @@ local function run()
   end
   vim.api.nvim_set_current_buf(source)
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
-  for keys, prompt in pairs({ ff = "workspace> ", sw = "workspace> ", sr = "recipe> ", sk = "kernel> " }) do
+  for keys, prompt in pairs({ [" "] = "workspace> ", ["/"] = "workspace> ", ff = "workspace> ", sw = "workspace> ", sr = "recipe> ", sk = "kernel> " }) do
     picked = nil
     press(" " .. keys)
     if picked ~= prompt then

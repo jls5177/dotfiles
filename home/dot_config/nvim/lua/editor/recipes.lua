@@ -72,14 +72,95 @@ function M.jump()
     end
   end
   local info = require("editor.yocto").resolve(file)
-  local root = vim.bo.filetype == "dts" and info.kernel_root or paths.workspace(file, info.build)
-  local found = matches(root, vim.fs.basename(token))
-  if token:find("/", 1, true) then
-    found = vim.tbl_filter(function(path)
+  local dts = vim.bo.filetype == "dts"
+  local function find(root)
+    return vim.tbl_filter(function(path)
       return path:sub(-#token - 1) == "/" .. token
-    end, found)
+    end, matches(root, vim.fs.basename(token)))
+  end
+  local found = find(dts and info.kernel_root or paths.workspace(file, info.build))
+  -- A layer's device tree includes files that only the unpacked kernel has.
+  if dts and #found == 0 and not info.kernel_root then
+    for _, kernel in ipairs(paths.kernels(file)) do
+      vim.list_extend(found, find(kernel))
+    end
   end
   pick(found, token)
+end
+
+local function compatible_strings()
+  local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+  local strings = {}
+  for i, line in ipairs(vim.api.nvim_buf_get_lines(0, row - 1, row + 9, false)) do
+    for left, text, right in line:gmatch('()"([^"]*)"()') do
+      if i == 1 and col + 1 >= left and col + 1 < right then
+        return { text }
+      end
+      strings[#strings + 1] = text
+    end
+    if line:find(";", 1, true) then
+      break
+    end
+  end
+  return strings
+end
+
+local function drivers(kernel, text, dirs)
+  dirs = vim.tbl_filter(function(dir) return paths.isdir(kernel .. "/" .. dir) end, dirs)
+  if #dirs == 0 then
+    return {}
+  end
+  local quoted = '"' .. text:gsub("[^%w_,/-]", "\\%0") .. '"'
+  local argv = { "rg", "--no-ignore", "--no-heading", "--with-filename", "--line-number", "--null", "--color=never",
+    "--glob", "*.{c,h}", "--regexp",
+    [[(\.compatible\s*=\s*|(DECLARE\w*|IRQCHIP_MATCH)\s*\(.*)]] .. quoted, "--" }
+  local result = vim.system(vim.list_extend(argv, dirs), { cwd = kernel, text = true }):wait()
+  local found, seen = {}, {}
+  for file, line in (result.stdout or ""):gmatch("([^%z\n]+)%z(%d+):[^\n]*") do
+    if not seen[file] then
+      seen[file] = true
+      found[#found + 1] = { file = file, line = tonumber(line) }
+    end
+  end
+  table.sort(found, function(a, b) return a.file < b.file end)
+  return found
+end
+
+-- Jump from a compatible string to the driver that matches it.
+function M.driver()
+  local strings = compatible_strings()
+  if #strings == 0 then
+    vim.cmd.normal({ args = { "gd" }, bang = true })
+    return
+  end
+  search.kernel(vim.api.nvim_buf_get_name(0), function(kernel)
+    local function open(hit)
+      if hit then
+        vim.cmd("normal! m'")
+        vim.cmd.edit({ args = { kernel .. "/" .. hit.file }, magic = { file = false } })
+        vim.api.nvim_win_set_cursor(0, { hit.line, 0 })
+        vim.cmd("normal! ^zz")
+      end
+    end
+    -- Board code for other architectures lists many generic strings, so look there last.
+    for _, dirs in ipairs({ { "drivers", "sound", "net" }, { "arch" } }) do
+      for _, text in ipairs(strings) do
+        local found = drivers(kernel, text, dirs)
+        if #found == 1 then
+          open(found[1])
+          return
+        elseif #found > 1 then
+          vim.ui.select(found, {
+            prompt = "Drivers for " .. text,
+            format_item = function(hit) return hit.file .. ":" .. hit.line end,
+          }, open)
+          return
+        end
+      end
+    end
+    vim.notify("No driver for " .. table.concat(strings, ", ") .. " in this kernel. Space s X searches Sourcegraph.",
+      vim.log.levels.WARN)
+  end)
 end
 
 function M.appends()
@@ -109,6 +190,9 @@ function M.setup()
     pattern = { "bitbake", "dts" },
     callback = function(event)
       vim.keymap.set("n", "gf", M.jump, { buffer = event.buf, desc = "Jump to include or class" })
+      if event.match == "dts" then
+        vim.keymap.set("n", "gd", M.driver, { buffer = event.buf, desc = "Driver for compatible string" })
+      end
       if event.match == "bitbake" then
         vim.keymap.set("n", "<leader>sb", M.appends, { buffer = event.buf, desc = "Recipe appends" })
       end

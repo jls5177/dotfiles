@@ -49,6 +49,12 @@ NON_BUILD_DIRS = (OTHER_WORK_DIRS - {"build"}) | {
 }
 
 
+# Task output that some recipes leave in WORKDIR, next to a source directory with a similar name.
+OUTPUT_DIR = re.compile(r"^(sstate-|deploy-|intercept_scripts|oe-rootfs|rootfs|image|dummylib|gcc-\d|autom4te\.cache$|\.libs$|CMakeFiles$)|\.sstate$|-manifest$|-image-complete$")
+# Built once for the toolchain from the shared GCC tree; their WORKDIR holds only output.
+TOOLCHAIN = re.compile(r"(libgcc|gcc-runtime|gcc-sanitizers|libgfortran|gcc-source)")
+
+
 class Problem(Exception):
     """An expected, actionable failure."""
 
@@ -173,15 +179,34 @@ def source_root(workdir, path=None):
             candidate = workdir / parts[0]
             if candidate.is_dir():
                 return candidate
-    for name in ("git", "source", "sources-unpack"):
-        candidate = workdir / name
-        if name == "sources-unpack" and candidate.is_dir():
-            roots = [p for p in children(candidate) if p.is_dir()]
-            if len(roots) == 1:
-                return roots[0]
-        if candidate.is_dir():
-            return candidate
-    return workdir
+    return unpacked_source(workdir) or workdir
+
+
+def subdirectories(path):
+    return [p for p in children(path) if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")]
+
+
+def unpacked_source(workdir):
+    """Guess S from the unpacked layout; None when sources sit directly in WORKDIR or there are none."""
+    recipe = workdir.parent.name
+    names = [p for p in subdirectories(workdir) if any(p.iterdir())]
+    unpacked = [p for p in subdirectories(workdir / "sources-unpack") if any(p.iterdir())]
+    other = [p for p in names if p.name not in NON_BUILD_DIRS | {"build", "patches", "sources"}
+             and not OUTPUT_DIR.search(p.name)]
+    for found in (
+        [p for p in names if p.name in ("git", "source")],
+        [p for p in other if p.name == recipe or p.name.startswith(recipe + "-")],
+        [p for p in unpacked if p.name == "git" or p.name.startswith(recipe)],
+        [p for p in other if re.search(r"\d", p.name) or p.name in ("src", "work")],
+        unpacked if len(unpacked) == 1 else [],
+        other if len(other) == 1 else [],
+        [p for p in names if p.name == "sources"],
+        [workdir / "sources-unpack"] if any(not p.name.endswith((".patch", ".diff"))
+                                            for p in children(workdir / "sources-unpack")) else [],
+    ):
+        if found:
+            return found[0]
+    return None
 
 
 def kernel_layout(build, work=None, trees=None):
@@ -925,6 +950,112 @@ def write_scope(cache, scope, build, names, work, layout=None):
         return result, failures
 
 
+def loose_source(path):
+    """Tell sources from output that a recipe built directly in WORKDIR left beside them."""
+    if path.is_symlink() or path.name.startswith(".") or OUTPUT_DIR.search(path.name):
+        return False
+    if path.name in NON_BUILD_DIRS | {"build", "patches", "debugsources.list", "CMakeCache.txt", "Makefile.in",
+                                      "config.log", "config.status", "build.ninja", "libtool"}:
+        return False
+    if path.is_dir():
+        return True
+    if path.name.startswith(("meson.cross", "meson.native", "toolchain.cmake")) or re.search(
+            r"\.(o|a|lo|la|so(\.[\d.]+)?|ko|pyc|gch)$", path.name):
+        return False
+    with path.open("rb") as data:
+        return data.read(4) != b"\x7fELF"
+
+
+def source_entries(build):
+    """Map each recipe to its patched source, or to the unpacked entries of a WORKDIR used as S."""
+    entries = {}
+    work = discover_work(build)
+    # A recipe can be built for several architectures; prefer the one most recipes use.
+    common = Counter(tune for workdirs in work.values() for tune in {w.parent.parent for w in workdirs})
+    for recipe, workdirs in work.items():
+        if TOOLCHAIN.match(recipe) or any((w / "rootfs").is_dir() for w in workdirs):
+            continue
+        selected = selected_workdirs(build, recipe, workdirs, checkout_input(build, recipe))
+        for workdir in sorted(selected, key=lambda w: -common[w.parent.parent]):
+            root = unpacked_source(workdir)
+            if root:
+                entries[recipe] = root
+                break
+            loose = {p.name: p for p in children(workdir) if loose_source(p)}
+            if any(p.is_file() for p in loose.values()):
+                entries[recipe] = loose
+                break
+    for recipe, _, _, root in kernel_layout(build, work):
+        entries[recipe] = root
+    # Copies of other sources in the list: a whole kernel tree, and U-Boot again.
+    if any(recipe.startswith("linux-") and recipe != "linux-libc-headers" for recipe in entries):
+        entries.pop("linux-libc-headers", None)
+    if any(recipe.startswith("u-boot") and "fw-utils" not in recipe for recipe in entries):
+        entries = {recipe: root for recipe, root in entries.items() if "u-boot-fw-utils" not in recipe}
+    for checkout in children(devtool(build)):
+        if checkout.is_dir() and target(checkout.name):
+            entries[checkout.name] = checkout.resolve()
+    return entries
+
+
+def replace_link(path, destination):
+    if path.is_symlink() and os.readlink(path) == str(destination):
+        return
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    temporary.symlink_to(destination)
+    os.replace(temporary, path)
+
+
+def sources(args):
+    """Publish a browsable directory of links: <recipe> -> its patched source."""
+    build = require_build(args.build)
+    cache = build_cache(build)
+    if under(cache.resolve(), build):
+        raise Problem("cache must be outside the build directory; set XDG_CACHE_HOME")
+    farm = cache / "sources"
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (cache / "sources.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        farm.mkdir(exist_ok=True, mode=0o700)
+        entries = source_entries(build)
+        roots = []
+        for recipe, source in sorted(entries.items()):
+            path = farm / recipe
+            if isinstance(source, dict):
+                # Links only: a real directory here never contains anything of the user's.
+                if path.is_symlink():
+                    path.unlink()
+                path.mkdir(exist_ok=True)
+                for old in children(path):
+                    if old.name not in source:
+                        old.unlink()
+                for name, destination in source.items():
+                    replace_link(path / name, destination)
+                    roots.append(f"{recipe}/{name}")
+            else:
+                replace_link(path, source)
+                roots.append(f"{recipe}/")
+        for old in children(farm):
+            if old.name in entries:
+                continue
+            if old.is_dir() and not old.is_symlink():
+                shutil.rmtree(old)
+            else:
+                old.unlink()
+        listing = cache / f".sources.{uuid.uuid4().hex}"
+        listing.write_bytes(b"".join(os.fsencode(root) + b"\0" for root in roots))
+        os.replace(listing, cache / "sources.list")
+    result = {"version": VERSION, "build": str(build), "directory": str(farm),
+              "list": str(cache / "sources.list"), "recipes": sorted(entries)}
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True))
+    else:
+        print(farm)
+    return 0
+
+
 def require_build(string):
     path = absolute(string)
     build = build_for(path.resolve()) or build_for(path)
@@ -1210,11 +1341,14 @@ def main():
     indexer.add_argument("--kernel", action="store_true", help="index the kernel in a separate scope")
     report = commands.add_parser("status", help="show indexed, stale and unavailable recipes")
     report.add_argument("build", metavar="BUILD", help="build directory or any path inside it")
-    for command in (resolver, indexer, report):
+    browser = commands.add_parser("sources", help="publish links to every recipe's patched source")
+    browser.add_argument("build", metavar="BUILD", help="build directory or any path inside it")
+    for command in (resolver, indexer, report, browser):
         command.add_argument("--json", action="store_true", help="write machine-readable JSON")
     args = parser.parse_args()
     try:
-        return {"resolve": resolve, "index": index, "status": status}[args.action](args)
+        return {"resolve": resolve, "index": index, "status": status,
+                "sources": sources}[args.action](args)
     except (Problem, OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         warn(error)
         return 1

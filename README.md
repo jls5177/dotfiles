@@ -292,10 +292,14 @@ check that no Git process is using that path before removing the lock.
 
 | Key | Action |
 | --- | --- |
-| `Space e` / `Space f f` | Toggle the file tree / find workspace files |
-| `Space s w` / `s r` / `s k` | Search workspace / recipe / kernel (all start with `Space`) |
+| `Space Space` / `Space e` | Find workspace files / toggle the file tree |
+| `Space /` | Search text in the workspace |
+| `Space s r` / `Space s k` | Search text in the current recipe / the unpacked kernel |
+| `Space f p` / `Space s p` / `Space f P` | Every recipe's patched source: find a file / search text / browse the tree |
+| `Space ,` / `Ctrl-o` / `Ctrl-i` | Switch between open files / go back / go forward |
 | `Space s J` | Search and replace across files |
 | `gd` / `gr` / `Space c r` | Definition / references / rename |
+| `gd` on a device tree `compatible` string | Open the kernel driver that matches it |
 | `gf` / `Space s b` | Follow an include or class / find BitBake appends |
 | `:YoctoIndex` | Index the current recipe or kernel, then restart its clangd |
 | `Space u f` | Toggle format on save (off initially) |
@@ -350,6 +354,14 @@ most recently configured work directory. `resolve` reports staleness for the
 open file's recipe; its `index_command` also refreshes any other stale recipes.
 Kernel commands are generated separately; if several kernel builds are found,
 pass the desired kernel object directory with `--kernel`.
+
+`yocto-clangd sources BUILD` publishes a directory with one link per recipe to
+its patched source, leaving out build output, and prints its path. The
+`Space f p`, `Space s p` and `Space f P` keys use it. A `devtool` checkout
+replaces the build's copy. Recipes restored from shared state have no source;
+unpack and patch every recipe, without building, with
+`bitbake IMAGE --runall=patch`. Toolchain sources and duplicate kernel headers
+and U-Boot copies are left out.
 
 The tool never runs BitBake or a compiler and writes only to its own cache
 under `${XDG_CACHE_HOME:-~/.cache}/yocto-clangd`. Re-index after a build or

@@ -45,6 +45,20 @@ function M.builds(root)
   return builds
 end
 
+-- Kernel sources unpacked by the builds of the workspace that contains path.
+function M.kernels(path)
+  local root, yocto = M.workspace(path)
+  local kernels = {}
+  for _, build in ipairs(yocto and M.builds(root) or {}) do
+    for _, pattern in ipairs({ "/tmp/work-shared/*/kernel-source", "/tmp[-_.]*/work-shared/*/kernel-source" }) do
+      vim.list_extend(kernels, vim.fn.glob(vim.fn.escape(build, "\\*?[{`$") .. pattern, true, true))
+    end
+  end
+  kernels = vim.tbl_filter(M.isdir, kernels)
+  table.sort(kernels)
+  return kernels, root
+end
+
 function M.workspace(path, build)
   if build then
     local parent = vim.fs.dirname(build)

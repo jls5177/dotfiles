@@ -26,6 +26,11 @@ local function secret(path)
   local name = vim.fs.basename(path)
   local ext = name:match("%.([^.]+)$")
   local source = source_ext[ext]
+  local stem = name:gsub("%.[^.]*$", "")
+  -- Source files that exist to hold secrets, unlike code about them such as secret_store.cpp.
+  if stem:match("%f[%w]secrets?$") or stem:match("%f[%w]passwords?$") or stem:match("%f[%w]vault_pass$") then
+    return true
+  end
   if vim.tbl_contains(private_names, name) or private_ext[ext]
     or not source and name:match("^id_") and not name:match("%.pub$")
     or name:match("^%.authinfo")

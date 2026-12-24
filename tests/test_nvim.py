@@ -234,7 +234,7 @@ class NeovimTests(Profile):
         """)
 
     def test_inline_copilot_requires_project_and_rejects_credentials(self):
-        secrets = ("id_rsa", "key.P12", "cert.pfx", "store.jks", "db.kdbx", "sign.gpg", "backup.asc",
+        secrets = ("secrets.py", "secrets.h", "arduino_secrets.h", "passwords.py", "vault_pass.py", "id_rsa", "key.P12", "cert.pfx", "store.jks", "db.kdbx", "sign.gpg", "backup.asc",
                    ".gnupg/a", ".git-credentials", ".npmrc", ".pypirc", ".pgpass", ".my.cnf", ".kube/config",
                    ".docker/config.json", ".aws/config", ".azure/profile.json", "gh/hosts.yml", "rclone.conf",
                    "prod-secret.json", "foo.env", "foo.env.local", "vars.tfvars", "a.tfstate",

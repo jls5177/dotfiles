@@ -258,6 +258,43 @@ up unrecorded or locally edited files (up to 4,096 entries and 64 MiB per subtre
 directory removals or replacements are skipped with a message; unrelated files
 still apply.
 
+### Neovim and tmux
+
+On a build host that needs to keep its own shell, Git, SSH and credentials,
+clone the repo, then run `make editor DRYRUN=true` to preview and `make editor`
+to install just the editor profile. It prints the package command if tools are
+missing; it never installs packages or needs age. It keeps its own state in
+`~/.local/state/dotfiles-editor` and stops rather than overwriting local editor
+files. **Do not run `make unlock` on an editor-only host.** Start with `tmux`,
+then type `nvim`. With the full dotfiles, `vim` and `$EDITOR` use Neovim when
+it is installed.
+
+The first Neovim launch needs network access for the locked plugins and
+Tree-sitter parsers. Use Neovim 0.13 or later and tmux 3.4 or later. If Debian's
+packages are older, use the upstream Neovim and Tree-sitter CLI releases and
+install chezmoi from its upstream release. On macOS, make sure `clangd` on
+`PATH` is the one you intend to use (Homebrew LLVM supplies it).
+`make nvim-update` tests plugin updates in isolation before writing the seed
+lock for review. Neovim keeps its writable copy outside the deployed config.
+
+| Key | Action |
+| --- | --- |
+| `Space e` / `Space f f` | Toggle the file tree / find workspace files |
+| `Space s w` / `s r` / `s k` | Search workspace / recipe / kernel (all start with `Space`) |
+| `gd` / `gr` / `Space c r` | Definition / references / rename |
+| `gf` / `Space s b` | Follow an include or class / find BitBake appends |
+| `:YoctoIndex` | Index the current recipe or kernel, then restart its clangd |
+| `Space u f` | Toggle format on save (off initially) |
+| `Space u a` / `Alt-;` / `Alt-l` | Cycle Copilot mode / request or cycle a suggestion / accept |
+| `y` / `Ctrl-h/j/k/l` | Yank to your local terminal clipboard over SSH / move across splits and panes |
+| `Ctrl-b` then `\|`, `-`, or `Ctrl-l` | Split side by side, split top and bottom, or clear the shell |
+
+Copilot starts in manual mode; use `:Copilot auth` only when you want to sign
+in. Yocto `tmp/work` and `tmp/work-shared` buffers are read-only and reject
+workspace edits. Use a `devtool` checkout to edit. If needed, set
+`vim.g.yocto_clangd_jobs` (default `4`) or `vim.g.yocto_clangd_nice` (default
+`10`) in Neovim before opening source files.
+
 ### Helper Scripts
 
 * `scripts/chez.sh`: Wrapper for `init`, `apply`, `diff`, `status`, `verify`,

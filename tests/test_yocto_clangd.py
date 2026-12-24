@@ -467,10 +467,36 @@ Path(a.o).write_text(json.dumps(entries))
         self.assertFalse(os.path.lexists(farm / "local"))
         self.assertEqual((farm / "from-git").resolve(), (arm / "from-git/1.0/git").resolve())
         self.assertEqual([p.name for p in (farm / "flat").iterdir()], ["renamed.c"])
+        # Files that someone put in the link directory, or links in its place, are left alone.
+        stray = write(farm / "flat/notes.txt")
+        self.assertIn("unexpected content", self.run_tool("sources", self.build, exit=1).stderr)
+        self.assertTrue(stray.is_file())
+        stray.unlink()
         shutil.rmtree(flat)
         publish()
         self.assertFalse((farm / "flat").exists())
         self.assertTrue((arm / "custom/1/src/main.c").is_file())
+        shutil.rmtree(farm)
+        elsewhere = write(self.root / "elsewhere/keep.txt")
+        farm.symlink_to(elsewhere.parent, target_is_directory=True)
+        self.assertIn("must not be a link", self.run_tool("sources", self.build, exit=1).stderr)
+        self.assertTrue(elsewhere.is_file())
+
+    def test_sources_handles_partial_and_unreadable_recipes(self):
+        work = self.build / "tmp/work/board-poky-linux"
+        for path in ("mixed/1/main.c", "mixed/1/include/a.h", "unpacked/1/sources-unpack/main.c",
+                     "unpacked/1/sources-unpack/include/a.h", "good/1/git/a.c", "good/1/image/x",
+                     "linux-acme/6/linux-board-build/Makefile"):
+            write(work / path)
+        kernel = write(self.build / "tmp/work-shared/board/kernel-source/Kbuild").parent
+        blocked = work / "good/1/image"
+        blocked.chmod(0)
+        self.addCleanup(blocked.chmod, 0o700)
+        farm = Path(json.loads(self.run_tool("sources", self.build, "--json").stdout)["directory"])
+        self.assertEqual({p.name for p in (farm / "mixed").iterdir()}, {"main.c", "include"})
+        self.assertEqual((farm / "unpacked").resolve(), (work / "unpacked/1/sources-unpack").resolve())
+        self.assertEqual((farm / "good").resolve(), (work / "good/1/git").resolve())
+        self.assertEqual((farm / "linux-acme").resolve(), kernel.resolve(), "unconfigured kernel")
 
 
 if __name__ == "__main__":

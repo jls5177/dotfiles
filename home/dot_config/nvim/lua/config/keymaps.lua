@@ -8,7 +8,8 @@ local function tree()
   if open then
     open:close()
   else
-    Snacks.explorer({ cwd = search.spec("workspace", vim.api.nvim_buf_get_name(0)).cwd })
+    local spec = search.spec("workspace", vim.api.nvim_buf_get_name(0))
+    Snacks.explorer({ cwd = spec.yocto and spec.cwd or LazyVim.root() })
   end
 end
 for _, key in ipairs({ "<leader>e", "<leader>fe" }) do

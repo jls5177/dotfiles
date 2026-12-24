@@ -100,13 +100,19 @@ function M.parser_dir(root)
   return path
 end
 
+-- Parsers this configuration needs besides LazyVim's own.
+M.parsers = { "bitbake", "devicetree" }
+
 function M.rebuild_parsers(root)
     local destination = M.parser_dir(root)
     if destination == vim.fn.stdpath("data") .. "/site" then
       local info = assert(require("lazy.manage.git").info(root .. "/nvim-treesitter"))
       destination = vim.fn.stdpath("data") .. "/dotfiles-parsers/" .. info.commit
     end
-    if uv.fs_stat(destination .. "/.complete") then
+    local present = vim.iter(M.parsers):all(function(lang)
+      return uv.fs_stat(destination .. "/parser/" .. lang .. ".so")
+    end)
+    if present and uv.fs_stat(destination .. "/.complete") then
       return
     end
     local data = vim.fn.stdpath("data")
@@ -129,6 +135,7 @@ function M.rebuild_parsers(root)
       end
     end
     if not next(used) then return end
+    for _, lang in ipairs(M.parsers) do used[lang] = true end
     local rtp = vim.o.runtimepath
     vim.opt.rtp:prepend(root .. "/nvim-treesitter")
     local stage = destination .. "." .. uv.os_getpid()

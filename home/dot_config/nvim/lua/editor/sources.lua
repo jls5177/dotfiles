@@ -54,6 +54,9 @@ end
 
 -- Quoted because fzf-lua inspects commands: it moves its own flags before a bare "--",
 -- and a bare "-0" makes it expect results separated by NUL.
+-- The flags it toggles with these keys would also land in the wrong place, so turn those off.
+local actions = { ["alt-i"] = false, ["alt-h"] = false, ["alt-f"] = false }
+
 local function command(args, query)
   local words = vim.tbl_map(vim.fn.shellescape, args)
   return "xargs '-0' rg " .. table.concat(words, " ") .. " '--'" .. query .. " < ../sources.list"
@@ -62,7 +65,7 @@ end
 function M.files()
   publish(function(info)
     require("fzf-lua").files({
-      cwd = info.directory, prompt = "sources> ",
+      cwd = info.directory, prompt = "sources> ", actions = actions,
       raw_cmd = command(vim.list_extend({ "--files" }, rg), ""),
     })
   end)
@@ -70,9 +73,9 @@ end
 
 function M.grep()
   publish(function(info)
-    local args = vim.list_extend({ "--column", "--line-number", "--no-heading", "--color=always", "--smart-case" }, rg)
+    local args = vim.list_extend({ "--with-filename", "--column", "--line-number", "--no-heading", "--color=always", "--smart-case" }, rg)
     require("fzf-lua").live_grep({
-      cwd = info.directory, prompt = "sources> ", rg_glob = false, no_column_hide = true,
+      cwd = info.directory, prompt = "sources> ", actions = actions, rg_glob = false, no_column_hide = true,
       cmd = "sh -c " .. vim.fn.shellescape(command(args, ' "$1"')) .. " rg",
     })
   end)

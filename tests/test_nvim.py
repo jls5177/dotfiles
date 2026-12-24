@@ -24,7 +24,7 @@ class Profile(unittest.TestCase):
             prefix="editor-test-", dir=os.environ.get("EDITOR_TEST_DIR") or os.environ.get("TMPDIR") or ROOT,
         )
         self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.env = os.environ.copy()
         for name in ("NVIM_APPNAME", "NVIM", "VIM", "VIMRUNTIME", "VIMINIT", "EXINIT", "CFG_FILE", "DRYRUN",
                      "MAKEFLAGS", "MFLAGS", "GIT_DIR", "GIT_WORK_TREE"):
@@ -487,6 +487,22 @@ class NeovimTests(Profile):
           open("project/meta/recipes/one_1.bb")
           require("editor.recipes").appends()
           assert(vim.api.nvim_buf_get_name(0):match("/one_%%%.bbappend$"))
+          results(captured.cmd .. " -- -needle || true")
+          search.open("kernel")
+          assert(captured.rg_opts:match(" %-e$"), "a query starting with a dash would be read as a flag")
+          vim.fn.mkdir(root .. "/ordinary/.git", "p")
+          require("editor.yocto").resolve = function() return { state = "none" } end
+          open("ordinary/a.c")
+          local asked = {}
+          LazyVim = { pick = function(name) return function() asked[#asked + 1] = name end end }
+          captured = nil
+          search.open("workspace", true)
+          search.open("workspace")
+          same(asked, { "files", "live_grep" })
+          assert(not captured, "an ordinary project lost LazyVim's pickers")
+          require("editor.yocto").resolve = function()
+            return { build = root .. "/project/build/demo", kernel_root = root .. "/project/kernel" }
+          end
           open("project/kernel/a.dts")
           same(vim.bo.filetype, "dts")
           require("editor.recipes").jump()
@@ -504,7 +520,6 @@ class NeovimTests(Profile):
         self.file(shared.format("two", "m2") + "arch/arm/boot/dts/soc/soc.dtsi")
         self.lua("""
           require("config.autocmds")
-          root = vim.uv.fs_realpath(root)
           require("editor.yocto").resolve = function() return { state = "none" } end
           local messages, choices, picked = {}, nil, nil
           vim.notify = function(message) messages[#messages + 1] = message end
@@ -548,7 +563,6 @@ class NeovimTests(Profile):
         helper.symlink_to(ROOT / "home/scripts/executable_yocto-clangd")
         self.env["XDG_CACHE_HOME"] = str(self.base / "cache")
         self.lua("""
-          root = vim.uv.fs_realpath(root)
           vim.g.yocto_clangd_cmd = root .. "/yocto-clangd"
           require("config.autocmds")
           local opts
@@ -573,6 +587,16 @@ class NeovimTests(Profile):
           ask("grep")
           local hits = run(opts.cmd .. " needle")
           assert(hits:find("app/src/main.c", 1, true) and not hits:find("generated", 1, true), hits)
+          same(opts.actions["alt-i"], false)
+          vim.fn.delete(root .. "/ws/build/one/tmp/work/arm-oe-linux/app", "rf")
+          ask("grep")
+          assert(run(opts.cmd .. " needle"):find("^[^\\n]*loose/tool.c"), "a single file's name was left out")
+          ask("files")
+          for _, path in ipairs({ "src/main.c" }) do
+            vim.fn.mkdir(root .. "/ws/build/one/tmp/work/arm-oe-linux/app/1.0/git/src", "p")
+            vim.fn.writefile({ "needle" }, root .. "/ws/build/one/tmp/work/arm-oe-linux/app/1.0/git/" .. path)
+          end
+          ask("files")
           for path, target in pairs({ ["app/src/main.c"] = "app/1.0/git/src/main.c", ["loose/tool.c"] = "loose/1.0/tool.c" }) do
             vim.cmd.edit(opts.cwd .. "/" .. path)
             same(vim.api.nvim_buf_get_name(0), root .. "/ws/build/one/tmp/work/arm-oe-linux/" .. target)
@@ -591,19 +615,22 @@ class NeovimTests(Profile):
         self.file(kernel + "arch/arm/boot/dts/board.dts",
                   'compatible = "acme,chip-i2c";\ncompatible = "acme,new-i2c",\n\t"acme,chip-i2c";\n'
                   'compatible = "gpio-leds";\ncompatible = "acme,soc";\ncompatible = "fixed-clock";\n'
-                  'compatible = "acme.chip-i2c";\nstatus;\n')
+                  'compatible = "acme.chip-i2c";\nstatus;\npinctrl-names = "gpio-leds";\n')
+        self.file(kernel + "arch/arm/include/asm/Kbuild")
+        self.file(kernel + "arch/arm/include/asm/io.h")
         self.lua("""
           require("config.autocmds")
-          root = vim.uv.fs_realpath(root)
           require("editor.yocto").resolve = function() return { state = "none" } end
           local message, choices
           vim.notify = function(text) message = text end
           vim.ui.select = function(items) choices = items end
-          local function go(line, column)
+          local function go(line, column, wait)
             message, choices = nil, nil
             open("linux/arch/arm/boot/dts/board.dts")
             vim.api.nvim_win_set_cursor(0, {line, column or 0})
             vim.api.nvim_feedkeys("gd", "mx", false)
+            local dts = vim.api.nvim_get_current_buf()
+            vim.wait(wait or 5000, function() return message or choices or vim.api.nvim_get_current_buf() ~= dts end)
             return vim.api.nvim_buf_get_name(0):sub(#root + 8) .. ":" .. vim.api.nvim_win_get_cursor(0)[1]
           end
           same(go(1, 18), "drivers/i2c/i2c-chip.c:3")
@@ -618,6 +645,11 @@ class NeovimTests(Profile):
           same(#choices, 2)
           go(7)
           assert(message:find("No driver", 1, true), "the dot was treated as a wildcard")
+          go(9, 18, 300)
+          assert(not message and not choices, "another property was looked up")
+          require("editor.search").kernel(root .. "/linux/arch/arm/include/asm/io.h", function(kernel)
+            same(kernel, root .. "/linux")
+          end)
         """)
 
     def test_copilot_modes_number_events_and_write_only_clipboard(self):

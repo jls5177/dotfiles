@@ -31,8 +31,10 @@ end
 -- Call done(root) with the kernel source for file: its own, or one unpacked by the workspace's builds.
 function M.kernel(file, done)
   local own = require("editor.yocto").resolve(file).kernel_root
-  local checkout = vim.fs.root(file, "Kbuild")
-  if own or (checkout and paths.isdir(checkout .. "/drivers")) then
+  local checkout = vim.fs.root(file, function(name, dir)
+    return name == "Kbuild" and paths.isdir(dir .. "/drivers")
+  end)
+  if own or checkout then
     done(own or checkout)
     return
   end
@@ -64,6 +66,10 @@ function M.open(scope, files)
     vim.notify("No Yocto " .. scope .. " source directory for this file", vim.log.levels.WARN)
     return
   end
+  if not spec.yocto then
+    LazyVim.pick(files and "files" or "live_grep")()
+    return
+  end
   M.run(scope, spec, files)
 end
 
@@ -80,7 +86,7 @@ function M.run(scope, spec, files)
     if files then
       opts.cmd = "rg " .. quote(args)
     else
-      opts.rg_opts = quote(args)
+      opts.rg_opts = quote(args) .. " -e"
     end
   else
     local devtool = {}
@@ -92,7 +98,7 @@ function M.run(scope, spec, files)
     end
     local normal = "rg " .. quote(args)
     if #devtool == 0 then
-      opts.cmd = normal
+      opts.cmd = files and normal or normal .. " -e"
     else
       local sources = "rg " .. quote(M.rg_args(spec, files, true))
       if files then
@@ -102,6 +108,8 @@ function M.run(scope, spec, files)
           .. sources .. ' -- "$1" ' .. quote(devtool)) .. " rg"
         opts.rg_glob = false
         opts.no_column_hide = true
+        -- fzf-lua would add the flags these toggle to sh, not rg.
+        opts.actions = { ["alt-i"] = false, ["alt-h"] = false, ["alt-f"] = false }
       end
     end
   end

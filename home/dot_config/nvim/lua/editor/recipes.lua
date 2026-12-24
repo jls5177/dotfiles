@@ -88,12 +88,23 @@ function M.jump()
   pick(found, token)
 end
 
+-- The strings of the compatible property at the cursor: the one under it, or else all of them.
 local function compatible_strings()
   local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+  local first = row
+  while first > 1 and first > row - 20 and not vim.fn.getline(first):find("=", 1, true) do
+    first = first - 1
+    if vim.fn.getline(first):find("[;{}]") then
+      return {}
+    end
+  end
+  if not vim.fn.getline(first):match("^%s*compatible%s*=") then
+    return {}
+  end
   local strings = {}
-  for i, line in ipairs(vim.api.nvim_buf_get_lines(0, row - 1, row + 9, false)) do
+  for i, line in ipairs(vim.api.nvim_buf_get_lines(0, first - 1, first + 19, false)) do
     for left, text, right in line:gmatch('()"([^"]*)"()') do
-      if i == 1 and col + 1 >= left and col + 1 < right then
+      if first + i - 1 == row and col + 1 >= left and col + 1 < right then
         return { text }
       end
       strings[#strings + 1] = text
@@ -105,25 +116,30 @@ local function compatible_strings()
   return strings
 end
 
-local function drivers(kernel, text, dirs)
+-- Call done with { [string] = { { file, line }, ... } } for the drivers under dirs.
+local function drivers(kernel, strings, dirs, done)
   dirs = vim.tbl_filter(function(dir) return paths.isdir(kernel .. "/" .. dir) end, dirs)
   if #dirs == 0 then
-    return {}
+    done({})
+    return
   end
-  local quoted = '"' .. text:gsub("[^%w_,/-]", "\\%0") .. '"'
-  local argv = { "rg", "--no-ignore", "--no-heading", "--with-filename", "--line-number", "--null", "--color=never",
-    "--glob", "*.{c,h}", "--regexp",
-    [[(\.compatible\s*=\s*|(DECLARE\w*|IRQCHIP_MATCH)\s*\(.*)]] .. quoted, "--" }
-  local result = vim.system(vim.list_extend(argv, dirs), { cwd = kernel, text = true }):wait()
-  local found, seen = {}, {}
-  for file, line in (result.stdout or ""):gmatch("([^%z\n]+)%z(%d+):[^\n]*") do
-    if not seen[file] then
-      seen[file] = true
-      found[#found + 1] = { file = file, line = tonumber(line) }
+  local escaped = vim.tbl_map(function(text) return (text:gsub("[^%w_,/-]", "\\%0")) end, strings)
+  local argv = { "rg", "--no-messages", "--no-ignore", "--no-heading", "--with-filename", "--line-number", "--null",
+    "--color=never", "--glob", "*.{c,h}", "--regexp",
+    [[(\.compatible\s*=\s*|(DECLARE\w*|IRQCHIP_MATCH)\s*\(.*)"(]] .. table.concat(escaped, "|") .. ')"', "--" }
+  vim.system(vim.list_extend(argv, dirs), { cwd = kernel, text = true }, vim.schedule_wrap(function(result)
+    local found, seen = {}, {}
+    for file, line, text in (result.stdout or ""):gmatch("([^%z\n]+)%z(%d+):([^\n]*)") do
+      for _, name in ipairs(strings) do
+        if not seen[name .. "\0" .. file] and text:find('"' .. name .. '"', 1, true) then
+          seen[name .. "\0" .. file] = true
+          found[name] = found[name] or {}
+          table.insert(found[name], { file = file, line = tonumber(line) })
+        end
+      end
     end
-  end
-  table.sort(found, function(a, b) return a.file < b.file end)
-  return found
+    done(found)
+  end))
 end
 
 -- Jump from a compatible string to the driver that matches it.
@@ -133,6 +149,7 @@ function M.driver()
     vim.cmd.normal({ args = { "gd" }, bang = true })
     return
   end
+  local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
   search.kernel(vim.api.nvim_buf_get_name(0), function(kernel)
     local function open(hit)
       if hit then
@@ -143,23 +160,35 @@ function M.driver()
       end
     end
     -- Board code for other architectures lists many generic strings, so look there last.
-    for _, dirs in ipairs({ { "drivers", "sound", "net" }, { "arch" } }) do
-      for _, text in ipairs(strings) do
-        local found = drivers(kernel, text, dirs)
-        if #found == 1 then
-          open(found[1])
-          return
-        elseif #found > 1 then
-          vim.ui.select(found, {
-            prompt = "Drivers for " .. text,
-            format_item = function(hit) return hit.file .. ":" .. hit.line end,
-          }, open)
+    local places = { { "drivers", "sound", "net" }, { "arch" } }
+    local function look(place)
+      if not places[place] then
+        vim.notify("No driver for " .. table.concat(strings, ", ")
+          .. " in this kernel. Space s X searches Sourcegraph.", vim.log.levels.WARN)
+        return
+      end
+      drivers(kernel, strings, places[place], function(found)
+        if vim.api.nvim_get_current_win() ~= win or vim.api.nvim_get_current_buf() ~= buf then
           return
         end
-      end
+        for _, text in ipairs(strings) do
+          local hits = found[text]
+          if hits and #hits == 1 then
+            open(hits[1])
+            return
+          elseif hits then
+            table.sort(hits, function(a, b) return a.file < b.file end)
+            vim.ui.select(hits, {
+              prompt = "Drivers for " .. text,
+              format_item = function(hit) return hit.file .. ":" .. hit.line end,
+            }, open)
+            return
+          end
+        end
+        look(place + 1)
+      end)
     end
-    vim.notify("No driver for " .. table.concat(strings, ", ") .. " in this kernel. Space s X searches Sourcegraph.",
-      vim.log.levels.WARN)
+    look(1)
   end)
 end
 

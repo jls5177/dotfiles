@@ -263,6 +263,38 @@ still apply.
 * `scripts/chez.sh`: Wrapper for `init`, `apply`, `diff`, `status`, `verify`,
   `managed`, `cat`, and `add`. Use raw Chezmoi for other commands.
 
+### clangd for Yocto builds
+
+Point `yocto-clangd` at an existing build (a directory with `conf` and `tmp`):
+
+```sh
+yocto-clangd index ~/openbmc/build/qemuarm64 --recipe bmcweb
+yocto-clangd index ~/openbmc/build/qemuarm64 --kernel
+yocto-clangd status ~/openbmc/build/qemuarm64
+yocto-clangd resolve --json path/to/file.cpp
+```
+
+Repeat `--recipe` to index several recipes at once, or use `--all` for all
+available target userspace recipes. Selected recipes replace their prior
+entries without discarding other recipes. For duplicate source files the first
+valid entry wins, ordered by recipe name, then database path, then entry order.
+Kernel commands are generated separately; if several kernel builds are found,
+pass the desired kernel object directory with `--kernel`.
+
+The tool never runs BitBake or a compiler and writes only to its own cache
+under `${XDG_CACHE_HOME:-~/.cache}/yocto-clangd`. Re-index after a build or
+devtool change; publishing replaces that scope's clangd index. For manual
+clangd use, take `--compile-commands-dir` from `database_dir` and
+`--query-driver` from the comma-joined exact paths in `query_drivers`. Use only
+trusted builds: clangd can execute those compiler paths, and `--kernel` runs
+the build's own kernel generator. Start with selected recipes and a small
+clangd job count.
+
+Exit codes: `0` success (including `resolve` for ordinary files), `1` no
+usable requested index or an operational error, `2` command-line usage error,
+and `130` interrupted. Rejected commands are reported without hiding usable
+entries. `status` and `resolve` never rebuild a cache.
+
 ### macOS workspace
 
 `mac-workspace` creates or adopts a case-sensitive, encrypted APFS volume in

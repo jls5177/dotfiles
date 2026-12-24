@@ -102,12 +102,3 @@ Documents
 .vimrc
 .zshrc
 {{- end }}
-
-{{- if .config_state.minimal }}
-{{- if ne .chezmoi.os "darwin" }}
-.config/skhd
-.config/yabai
-.config/spacebar
-.simplebarrc
-{{- end }}
-{{- end}}

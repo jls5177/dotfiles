@@ -636,7 +636,7 @@ if [ "$1" = bundle ]; then printf '%s\\n' "$*" >> "$BUNDLE_LOG"; fi
                             expected.append("Brewfile-Msft")
                         self.assertEqual(bundles, expected)
 
-    def test_bundle_failure_stops_subsequent_bundles(self):
+    def test_bundle_failure_is_reported_after_installing_the_rest(self):
         self.configure(platform="linux-ubuntu", email="test@microsoft.com", minimal=False)
         log = self.base / "failed-bundles"
         self.stub("brew", f'''
@@ -648,8 +648,9 @@ fi''')
         result = self.run_command(["bash", script], check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Brewfile-Ubuntu", log.read_text())
-        self.assertNotIn("Brewfile-common", log.read_text())
-        self.assertNotIn("Brewfile-Msft", log.read_text())
+        self.assertIn("Brewfile-common", log.read_text())
+        self.assertIn("Brewfile-Msft", log.read_text())
+        self.assertIn("did not install (Brewfile-Ubuntu", result.stdout + result.stderr)
 
     def test_missing_shell_on_cachyos_uses_pacman(self):
         self.fake_sudo()

@@ -29,8 +29,8 @@ after-startup-command = [
 
 [mode.main.binding]
     # See: https://nikitabobko.github.io/AeroSpace/goodies#open-a-new-window-with-applescript
-    alt-enter = 'exec-and-forget $HOME/.config/skhd/open_terminal.sh --single-instance'
-    alt-shift-enter = 'exec-and-forget $HOME/.config/skhd/open_terminal.sh --single-instance'
+    alt-enter = 'exec-and-forget $HOME/.config/aerospace/open_terminal.sh --single-instance'
+    alt-shift-enter = 'exec-and-forget $HOME/.config/aerospace/open_terminal.sh --single-instance'
 
     # i3 wraps focus by default
     alt-j =         'focus --boundaries-action wrap-around-the-workspace left'

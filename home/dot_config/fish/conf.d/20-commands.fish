@@ -1,6 +1,9 @@
 if not status is-interactive
     return
 end
+if command -q nvim
+    alias vim nvim
+end
 alias please sudo
 alias fucking sudo
 alias got git

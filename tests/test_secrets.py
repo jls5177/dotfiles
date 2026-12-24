@@ -96,7 +96,13 @@ class Isolated(unittest.TestCase):
                 output += chunk
                 while sent < len(answers) and output.count(prompt) > sent:
                     answer = answers[sent]
-                    os.write(fd, b"\x03" if answer == "\x03" else answer.encode() + b"\r")
+                    if answer == "\x03":
+                        # The prompt is flushed before the child starts its
+                        # read. Give slow emulated children time to get there.
+                        time.sleep(0.2)
+                        os.write(fd, b"\x03")
+                    else:
+                        os.write(fd, answer.encode() + b"\r")
                     sent += 1
             else:
                 os.killpg(pid, signal.SIGKILL)

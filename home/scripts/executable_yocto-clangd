@@ -1,0 +1,1228 @@
+#!/usr/bin/env python3
+"""Build private clangd compilation databases from existing Yocto outputs."""
+
+import argparse
+from collections import Counter
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+
+VERSION = 1
+FORMAT = 1
+DATABASE = "compile_commands.json"
+RECIPE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]*\Z")
+DRIVER_GLOBS = ",*?[]{}\\\r\n"
+WRAPPERS = {"ccache", "icecc", "distcc"}
+LEASE_NAME = re.compile(r"\.lease-([1-9][0-9]{0,9})\Z")
+LEASE_GRACE_NS = 60 * 10**9
+SHARD_NAME = re.compile(r"(.+)\.[0-9a-fA-F]{16}\.idx\Z")
+SHARD_DIR = Path(".cache/clangd/index")
+LINK_FALLBACK = {errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP, errno.ENOSYS}
+# Only clangd failures reproduced against a real database belong here.
+DROP_FLAGS = {
+    "-mabi=lp64": "Clang 23 rejects GCC's AArch64 ABI spelling; LP64 is already the default.",
+    "-Werror": "Clang promotes different warnings than GCC; keep warnings and explicit -Werror= rules.",
+}
+OTHER_WORK_DIRS = {
+    "build", "git", "sources-unpack", "source", "temp", "pseudo",
+    "image", "package", "packages-split", "pkgdata", "license-destdir",
+    "recipe-sysroot", "recipe-sysroot-native", "sysroot-destdir",
+}
+NON_BUILD_DIRS = (OTHER_WORK_DIRS - {"build"}) | {
+    "CMakeFiles", "meson-info", "meson-logs", "meson-private", "Testing",
+    "source-date-epoch", "deploy-source-date-epoch", "deploy-rpms", "deploy-ipks",
+    "deploy-debs", "spdx", "pkgdata-pdata-input", "pkgdata-sysroot",
+}
+
+
+class Problem(Exception):
+    """An expected, actionable failure."""
+
+
+def under(path, root):
+    return path == root or root in path.parents
+
+
+def absolute(path):
+    return Path(os.path.abspath(path))
+
+
+def is_build(path):
+    return (path / "conf").is_dir() and (path / "tmp").is_dir()
+
+
+def build_for(path):
+    for candidate in (path, *path.parents):
+        if is_build(candidate):
+            return candidate.resolve()
+    return None
+
+
+def tmp_name(name):
+    return name == "tmp" or name.startswith(("tmp-", "tmp_", "tmp."))
+
+
+def work_location(build, path):
+    """Return the tmp/work or tmp/work-shared prefix, and its remaining parts."""
+    if not under(path, build):
+        return None, ()
+    parts = path.relative_to(build).parts
+    for n, part in enumerate(parts[:6]):
+        if part in {"work", "work-shared"} and n and any(tmp_name(p) for p in parts[:n]):
+            return build.joinpath(*parts[:n + 1]), parts[n + 1:]
+    return None, ()
+
+
+def children(path):
+    try:
+        return sorted(path.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def work_trees(build):
+    todo = [(build, False, 0)]
+    while todo:
+        path, in_tmp, depth = todo.pop()
+        if in_tmp:
+            for name in ("work", "work-shared"):
+                tree = path / name
+                if tree.is_dir() and under(tree.resolve(), build):
+                    yield tree
+        if depth >= 4:
+            continue
+        for child in children(path):
+            if (tmp_name(child.name) or child.name.startswith(("mc", "multiconfig"))
+                    or (not in_tmp and depth > 0)):
+                if child.is_dir() and not child.is_symlink():
+                    todo.append((child, in_tmp or tmp_name(child.name), depth + 1))
+
+
+def target(name, tune=""):
+    return (bool(RECIPE_NAME.fullmatch(name))
+            and not name.startswith(("nativesdk-", "cross-"))
+            and not name.endswith("-native")
+            and "-cross" not in name
+            and "nativesdk" not in tune)
+
+
+def discover_work(build, names=None):
+    work = {}
+    for tree in work_trees(build):
+        if tree.name != "work":
+            continue
+        for tune in children(tree):
+            if not tune.is_dir():
+                continue
+            for recipe in children(tune):
+                if names is not None and recipe.name not in names:
+                    continue
+                if target(recipe.name, tune.name) and recipe.is_dir():
+                    versions = [p for p in children(recipe) if p.is_dir()]
+                    work.setdefault(recipe.name, []).extend(versions)
+    return {name: sorted(set(versions)) for name, versions in work.items()}
+
+
+def databases(workdir, watched=None):
+    """Find B directories in common Yocto layouts without an unbounded tree walk."""
+    found = set()
+    todo = [(workdir, 0)]
+    while todo:
+        path, depth = todo.pop()
+        if watched is not None:
+            watched[str(path)] = metadata(path)
+        database = path / DATABASE
+        exists = database.is_file()
+        if exists:
+            found.add(database)
+        if depth >= 3 or exists:
+            continue
+        for child in children(path):
+            if (child.name in NON_BUILD_DIRS or child.name.startswith(".")
+                    or child.is_symlink() or not child.is_dir()):
+                continue
+            todo.append((child, depth + 1))
+    return sorted(found)
+
+
+def devtool(build):
+    return build / "workspace" / "sources"
+
+
+def source_root(workdir, path=None):
+    if path and under(path, workdir):
+        parts = path.relative_to(workdir).parts
+        if len(parts) >= 2 and parts[0] == "sources-unpack":
+            unpacked = workdir.joinpath(*parts[:2])
+            return unpacked if unpacked.is_dir() else workdir / parts[0]
+        if parts and parts[0] not in (OTHER_WORK_DIRS - {"git", "source"}):
+            candidate = workdir / parts[0]
+            if candidate.is_dir():
+                return candidate
+    for name in ("git", "source", "sources-unpack"):
+        candidate = workdir / name
+        if name == "sources-unpack" and candidate.is_dir():
+            roots = [p for p in children(candidate) if p.is_dir()]
+            if len(roots) == 1:
+                return roots[0]
+        if candidate.is_dir():
+            return candidate
+    return workdir
+
+
+def kernel_layout(build, work=None, trees=None):
+    trees = list(work_trees(build)) if trees is None else trees
+    shared = [path for tree in trees if tree.name == "work-shared"
+              for path in children(tree) if (path / "kernel-source").is_dir()]
+    objects = []
+    if work is None:
+        work = discover_work(build)
+    for recipe, workdirs in work.items():
+        if not recipe.startswith("linux-"):
+            continue
+        for workdir in workdirs:
+            tree, parts = work_location(build, workdir)
+            if not tree or len(parts) != 3:
+                continue
+            candidates = [p for p in shared if p.parent.parent == tree.parent]
+            normalized = parts[0].replace("_", "-")
+            matched = [p for p in candidates
+                       if normalized.startswith(p.name.replace("_", "-") + "-")]
+            if matched:
+                candidates = sorted(matched, key=lambda p: (-len(p.name), str(p)))[:1]
+            if len(candidates) != 1:
+                continue
+            root = candidates[0] / "kernel-source"
+            if not (root / "scripts/clang-tools/gen_compile_commands.py").is_file():
+                continue
+            for obj in children(workdir):
+                if ((obj.name == "build" or re.fullmatch(r"linux-.*-build", obj.name))
+                        and (obj / ".config").is_file()):
+                    objects.append((recipe, workdir, obj, root))
+    return sorted(objects)
+
+
+def metadata(path):
+    try:
+        s = path.stat()
+        return [s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino]
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def input_file(path, first_line=False):
+    before = metadata(path)
+    with path.open("rb") as source:
+        data = source.readline() if first_line else source.read()
+    if before != metadata(path):
+        raise Problem(f"input changed while reading: {path}; retry when the build is idle")
+    return data, [before, hashlib.sha256(data).hexdigest()]
+
+
+def input_changed(path, previous, actual, first_line=False):
+    if previous is None:
+        return actual is not None
+    if actual == previous[0]:
+        return False
+    if actual is None:
+        return True
+    try:
+        return input_file(path, first_line)[1][1] != previous[1]
+    except (FileNotFoundError, NotADirectoryError, Problem):
+        return True
+
+
+def checkout_input(build, recipe):
+    checkout = devtool(build) / recipe
+    if not checkout.is_dir():
+        return None
+    link = checkout / "oe-workdir"
+    return [str(checkout.resolve()), str(checkout.readlink()) if checkout.is_symlink() else None,
+            str(link.readlink()) if link.is_symlink() else None]
+
+
+def selected_workdirs(build, recipe, workdirs, checkout):
+    if len(workdirs) < 2:
+        return workdirs
+    if checkout and checkout[2]:
+        chosen = (devtool(build) / recipe / "oe-workdir").resolve()
+        owned = [workdir for workdir in workdirs if workdir.resolve() == chosen]
+        if owned:
+            return owned[:1]
+    groups = {}
+    for workdir in workdirs:
+        groups.setdefault(workdir.parent.parent, []).append(workdir)
+
+    def rank(workdir):
+        configured = metadata(workdir / "temp/log.do_configure")
+        fallback = configured or metadata(workdir / "build" / DATABASE) or metadata(workdir)
+        return bool(configured), (fallback or [0, 0])[1], str(workdir)
+
+    return sorted(group[0] if len(group) == 1 else max(group, key=rank)
+                  for group in groups.values())
+
+
+def compiler_roots(build, workdir, tree):
+    globals_ = sorted({tree.parent, build / "tmp"})
+    return (workdir / "recipe-sysroot-native", workdir / "recipe-sysroot",
+            *(root / name for root in globals_ for name in ("sysroots", "sysroots-components")))
+
+
+def validate_driver(path, roots):
+    if not path.is_absolute() or any(c in str(path) for c in DRIVER_GLOBS):
+        raise Problem(f"compiler path cannot be passed exactly to clangd: {path}")
+    real = path.resolve()
+    if real.name in WRAPPERS:
+        raise Problem(f"compiler resolves to {real.name}, not a real driver: {path}")
+    if not (any(under(real, root) for root in roots)
+            and any(under(path, root) for root in roots)):
+        raise Problem(f"compiler outside approved sysroots: {path}")
+    try:
+        info = real.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        info = None
+    if not info or not stat.S_ISREG(info.st_mode) or not os.access(real, os.X_OK):
+        raise Problem(f"compiler is not an executable file: {path}")
+    return [str(real), [info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino],
+            [str(r) for r in roots]]
+
+
+def driver_digest(info, digests):
+    key = tuple(info[1])
+    if key not in digests:
+        fd = os.open(info[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            s = os.fstat(source.fileno())
+            if not stat.S_ISREG(s.st_mode) or (s.st_size, s.st_mtime_ns, s.st_dev, s.st_ino) != key:
+                raise Problem(f"compiler changed before reading: {info[0]}")
+            sha = hashlib.sha256()
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                sha.update(block)
+            s = os.fstat(source.fileno())
+            if (s.st_size, s.st_mtime_ns, s.st_dev, s.st_ino) != key:
+                raise Problem(f"compiler changed while reading: {info[0]}")
+        digests[key] = sha.hexdigest()
+    return digests[key]
+
+
+def same_driver(before, after, digests):
+    if after is None:
+        return False
+    # Older manifests included ctime and had no content digest.
+    if recorded_same_driver(before, after):
+        return True
+    return len(before) > 3 and before[3] == driver_digest(after, digests)
+
+
+def recorded_same_driver(before, after):
+    def stable(info):
+        values = info[1]
+        return values if len(values) == 4 else values[:2] + values[3:]
+
+    return ((before[0] == after[0] and stable(before) == stable(after))
+            or (len(before) > 3 and len(after) > 3 and before[3] == after[3]))
+
+
+def compiler(arg, directory, roots, digests):
+    path = Path(arg)
+    if arg != path.name or path.is_absolute():
+        original = directory / path
+        path = absolute(original)
+        if path != original and path.resolve() != original.resolve():
+            raise Problem(f"ambiguous compiler path through a symlink: {original}")
+        if not path.is_symlink() or path.resolve().name not in WRAPPERS:
+            info = validate_driver(path, roots)
+            return str(path), [*info, driver_digest(info, digests)]
+        arg = path.name
+    if any(c in arg for c in DRIVER_GLOBS):
+        raise Problem(f"compiler name cannot be passed exactly to clangd: {arg}")
+    # Never search PATH or another recipe's sysroot.
+    for root in roots[:2]:
+        bindir = root / "usr/bin"
+        matches = [p for p in [bindir / arg, *sorted(bindir.glob("*/" + path.name))]
+                   if p.name == arg and (p.exists() or p.is_symlink())
+                   and not (p.is_symlink() and p.resolve().name in WRAPPERS)]
+        if len(matches) == 1:
+            path = matches[0]
+            info = validate_driver(path, roots)
+            return str(path), [*info, driver_digest(info, digests)]
+        if len(matches) > 1:
+            raise Problem(f"ambiguous compiler in recipe sysroot: {arg}")
+    raise Problem(f"real compiler not found in recipe sysroots (wrappers are not drivers): {arg}")
+
+
+def normalize(entry, workdir, roots, drivers, digests):
+    if not isinstance(entry, dict):
+        raise Problem("compilation entry must be a JSON object")
+    directory, file = entry["directory"], entry["file"]
+    if not isinstance(directory, str) or not Path(directory).is_absolute():
+        raise Problem("compilation directory must be absolute")
+    if not isinstance(file, str) or not file or "\0" in directory + file:
+        raise Problem("invalid source filename or compilation directory")
+    directory_path = Path(directory)
+    if not directory_path.is_dir():
+        raise Problem(f"compilation directory no longer exists: {directory}")
+    path = (directory_path / file).resolve()
+    if not path.is_file():
+        raise Problem(f"source no longer exists: {path}")
+    args = entry.get("arguments")
+    if args is None:
+        command = entry["command"]
+        if not isinstance(command, str):
+            raise Problem("compilation command must be a string")
+        args = shlex.split(command)
+    if (not isinstance(args, list) or not args or not args[0]
+            or not all(isinstance(arg, str) and "\0" not in arg for arg in args)):
+        raise Problem("invalid compiler argument list")
+    wrapped = False
+    while args and Path(args[0]).name in WRAPPERS:
+        wrapped = True
+        args = args[1:]
+        if args and args[0] == "--":
+            args = args[1:]
+    if wrapped and (not args or not args[0] or args[0].startswith("-")):
+        raise Problem("compiler wrapper requires a compiler operand; wrapper options are unsupported")
+    key = (args[0], directory if "/" in args[0] and not args[0].startswith("/") else "",
+           workdir)
+    if key not in drivers:
+        try:
+            drivers[key] = compiler(args[0], directory_path, roots, digests)
+        except Problem as error:
+            drivers[key] = error
+    value = drivers[key]
+    if isinstance(value, Problem):
+        raise value
+    driver, info = value
+    return {"file": str(path), "directory": directory,
+            "arguments": [driver, *(arg for arg in args[1:] if arg not in DROP_FLAGS)]}, info
+
+
+def json_read(path):
+    return json.loads(path.read_bytes())
+
+
+def json_write(path, data):
+    with path.open("w", encoding="utf-8") as out:
+        json.dump(data, out, ensure_ascii=True, separators=(",", ":"))
+        out.write("\n")
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def build_cache(build):
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
+    key = hashlib.sha256(os.fsencode(build)).hexdigest()[:20]
+    return base.resolve() / "yocto-clangd" / f"{build.name}-{key}"
+
+
+def current(cache, scope):
+    link = cache / scope
+    for _ in range(2):
+        try:
+            name = os.readlink(link)
+            if not re.fullmatch(r"\." + scope + r"-[a-f0-9]{32}", name):
+                return None, None
+            directory = cache / name
+            if directory.is_symlink():
+                return None, None
+            manifest = json_read(directory / "manifest.json")
+            if (manifest["format"] != FORMAT or manifest["scope"] != scope
+                    or not isinstance(manifest["recipes"], dict)
+                    or not isinstance(manifest["failures"], dict)
+                    or not isinstance(manifest["files"], int)
+                    or (manifest["files"] and not manifest["recipes"])
+                    or (scope == "kernel" and not isinstance(manifest["kernel"], dict))
+                    or not (directory / DATABASE).is_file()):
+                return None, None
+            return directory, manifest
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError, KeyError, TypeError):
+            break
+    return None, None
+
+
+@contextlib.contextmanager
+def cache_lock(cache):
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (cache / "index.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Problem("another index run is using this build's cache; retry later") from error
+        yield
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def clean_generations(cache, scope):
+    # Keep the active generation available for any clients using it during publication.
+    active = cache / scope
+    name = os.readlink(active) if active.is_symlink() else None
+    for path in children(cache):
+        if path.name == name:
+            continue
+        if re.fullmatch(r"\." + scope + r"-[a-f0-9]{32}", path.name):
+            if path.is_dir() and not path.is_symlink():
+                try:
+                    manifest = path / "manifest.json"
+                    retired = path / ".retired"
+                    # An interrupted writer without a manifest was never discoverable by clients.
+                    marker = retired if retired.is_file() else manifest
+                    if marker.is_file() and time.time_ns() - marker.stat().st_mtime_ns < LEASE_GRACE_NS:
+                        continue
+                    if live_lease(path):
+                        continue
+                    shutil.rmtree(path)
+                except OSError as error:
+                    warn(f"could not collect retired cache {path}: {error}")
+        elif re.fullmatch(r"\." + scope + r"\.next-[a-f0-9]{32}", path.name):
+            if path.is_symlink():
+                path.unlink()
+
+
+def live_lease(path):
+    for lease in path.glob(".lease-*"):
+        match = LEASE_NAME.fullmatch(lease.name)
+        if not match:
+            continue
+        try:
+            os.kill(int(match[1]), 0)
+        except (ProcessLookupError, OverflowError):
+            continue
+        except PermissionError:
+            pass
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def generation(cache, scope):
+    ident = uuid.uuid4().hex
+    path = cache / f".{scope}-{ident}"
+    link = cache / f".{scope}.next-{ident}"
+    active = cache / scope
+    path.mkdir(mode=0o700)
+
+    def publish():
+        old = cache / os.readlink(active) if active.is_symlink() else None
+        sync_directory(path)
+        link.symlink_to(path.name)
+        if (old and old.parent == cache and re.fullmatch(r"\." + scope + r"-[a-f0-9]{32}", old.name)
+                and old.is_dir() and not old.is_symlink()):
+            (old / ".retired").touch(mode=0o600)
+        os.replace(link, active)
+        sync_directory(cache)
+
+    try:
+        yield path, publish
+    finally:
+        if link.is_symlink():
+            link.unlink()
+        if not active.is_symlink() or os.readlink(active) != path.name:
+            shutil.rmtree(path)
+
+
+def warn(message):
+    print(f"yocto-clangd: {message}", file=sys.stderr)
+
+
+def decode_database(data, label):
+    try:
+        entries = json.loads(data)
+        if not isinstance(entries, list):
+            raise ValueError("expected a JSON array")
+        return entries
+    except ValueError as error:
+        raise Problem(f"invalid compilation database {label}: {error}") from error
+
+
+def collect_entries(build, workdir, entries, label, drivers, digests, summary):
+    tree, _ = work_location(build, workdir)
+    roots = compiler_roots(build, workdir, tree)
+    for n, entry in enumerate(entries, 1):
+        try:
+            normalized, driver_info = normalize(entry, workdir, roots, drivers, digests)
+        except (Problem, ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
+            summary["rejected"] += 1
+            reason = str(error)
+            if reason not in summary["errors"]:
+                summary["errors"].append(reason)
+                warn(f"{label}, entry {n}: {reason}")
+            continue
+        summary["drivers"][normalized["arguments"][0]] = driver_info
+        summary["entries"].append(normalized)
+
+
+def collect_recipe(build, recipe, workdirs, drivers, digests):
+    checkout = checkout_input(build, recipe)
+    workdirs = selected_workdirs(build, recipe, workdirs, checkout)
+    summary = {"databases": {}, "drivers": {}, "entries": [], "errors": [],
+               "rejected": 0, "checkout": checkout, "source_roots": {},
+               "checkout_built": False, "workdirs": list(map(str, workdirs)), "watched_dirs": {}}
+    for workdir in workdirs:
+        for database in databases(workdir, summary["watched_dirs"]):
+            try:
+                data, info = input_file(database)
+                summary["databases"][str(database)] = info
+                entries = decode_database(data, database)
+                before = len(summary["entries"])
+                collect_entries(build, workdir, entries, database, drivers, digests, summary)
+                roots = Counter(source_root(workdir, Path(entry["file"]))
+                                for entry in summary["entries"][before:])
+                if roots:
+                    summary["source_roots"][str(workdir)] = str(roots.most_common(1)[0][0])
+            except (Problem, OSError) as error:
+                summary["errors"].append(str(error))
+                warn(error)
+    if summary["checkout"]:
+        checkout = Path(summary["checkout"][0])
+        summary["checkout_built"] = any(under(Path(entry["file"]), checkout)
+                                        for entry in summary["entries"])
+    return summary
+
+
+def not_indexable(workdirs, checkout, summary=None):
+    if summary:
+        if summary["rejected"] or summary["errors"]:
+            return "No usable compile commands; see the reported input errors."
+        if summary["databases"]:
+            return "The compile database contains no entries."
+    if not workdirs:
+        return "Not built." if checkout else "Unknown; no target work directory was found."
+    if any((workdir / "temp/log.do_compile").exists() for workdir in workdirs):
+        return "No compile database, probably Make or Autotools."
+    if checkout:
+        return "Not built; no completed compile or compilation database was found."
+    return "Unknown; no compile database or completed compile log was found."
+
+
+def kernel_cmds(obj, hashes=False):
+    result = {}
+    # Match the generator's directory walk, including its .cmd filename filter.
+    for directory, _, names in os.walk(obj):
+        for name in names:
+            if name.startswith(".") and name.endswith(".cmd"):
+                path = os.path.join(directory, name)
+                before = metadata(Path(path))
+                if before is None:
+                    continue
+                result[path] = input_file(Path(path), first_line=True)[1] if hashes else before
+    return result
+
+
+def kernel_entry_roots(layout):
+    return [str(layout[2]), str(layout[3]),
+            str(layout[3].with_name("kernel-build-artifacts"))]
+
+
+def collect_kernel(build, layout, destination, drivers, digests):
+    recipe, workdir, obj, root = layout
+    generator = root / "scripts/clang-tools/gen_compile_commands.py"
+    if not under(generator.resolve(), root.resolve()):
+        raise Problem(f"kernel generator escapes its source tree: {generator}")
+    raw = destination / "generated.json"
+    _, config = input_file(obj / ".config")
+    _, script = input_file(generator)
+    headers = {}
+    for name in ("include/config/auto.conf", "include/generated/autoconf.h",
+                 "include/generated/utsrelease.h"):
+        path = obj / name
+        headers[name] = input_file(path)[1] if path.is_file() else None
+    cmd_inputs = kernel_cmds(obj, hashes=True)
+    try:
+        result = subprocess.run(
+            [sys.executable, str(generator), "-d", str(obj), "-o", str(raw), str(obj)],
+            cwd=destination, capture_output=True, text=True, timeout=120,
+            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        )
+    except subprocess.TimeoutExpired as error:
+        raise Problem("kernel compile command generator timed out") from error
+    if result.returncode:
+        raise Problem(f"kernel generator failed ({result.returncode}): {result.stderr.strip()[-800:]}")
+    summary = {"drivers": {}, "entries": [], "errors": [], "rejected": 0,
+               "checkout": checkout_input(build, recipe)}
+    collect_entries(build, workdir, decode_database(raw.read_bytes(), generator),
+                    generator, drivers, digests, summary)
+    raw.unlink()
+    inputs = {"object": str(obj), "root": str(root), "config": config,
+              "generator": script, "commands": cmd_inputs,
+              "roots": kernel_entry_roots(layout), "headers": headers}
+    return recipe, summary, inputs
+
+
+def check_drivers(summary, trusted=None, digests=None):
+    safe, changed = [], False
+    trusted = {} if trusted is None else trusted
+    digests = {} if digests is None else digests
+    for path, previous in summary["drivers"].items():
+        key = (path, tuple(previous[2]))
+        if key not in trusted:
+            try:
+                trusted[key] = validate_driver(Path(path), tuple(map(Path, previous[2])))
+            except (Problem, OSError, RuntimeError):
+                trusted[key] = None
+        actual = trusted[key]
+        if actual is not None:
+            safe.append(path)
+        try:
+            changed |= not same_driver(previous, actual, digests)
+        except (OSError, Problem):
+            changed = True
+    return safe, changed
+
+
+def recipe_state(build, recipe, summary, workdirs, driver_changed):
+    reason = changed_recipe_inputs(build, recipe, summary)
+    if reason:
+        return reason
+    workdirs = selected_workdirs(build, recipe, workdirs, summary["checkout"])
+    if summary.get("workdirs", list(map(str, workdirs))) != list(map(str, workdirs)):
+        return "The selected recipe work directory changed."
+    watched = summary.get("watched_dirs")
+    if watched is None or any(metadata(Path(path)) != previous for path, previous in watched.items()):
+        now = {str(path) for workdir in workdirs for path in databases(workdir)}
+        if summary["databases"].keys() != now:
+            return "An input compilation database was added or removed."
+    if driver_changed:
+        return "A validated compiler changed or is no longer safe."
+    return None
+
+
+def changed_recipe_inputs(build, recipe, summary):
+    if checkout_input(build, recipe) != summary["checkout"]:
+        return "Devtool checkout appeared, changed, or was removed."
+    for path, info in summary["databases"].items():
+        path = Path(path)
+        actual = metadata(path)
+        if actual is None:
+            return "An input compilation database was removed."
+        if input_changed(path, info, actual):
+            return "An input compilation database changed."
+    return None
+
+
+def kernel_state(build, manifest, trusted=None):
+    inputs = manifest["kernel"]
+    obj, root = Path(inputs["object"]), Path(inputs["root"])
+    config = obj / ".config"
+    generator = root / "scripts/clang-tools/gen_compile_commands.py"
+    if input_changed(config, inputs["config"], metadata(config)):
+        return "The kernel object directory or .config changed."
+    if input_changed(generator, inputs["generator"], metadata(generator)):
+        return "The kernel compile command generator changed."
+    if any(input_changed(obj / name, info, metadata(obj / name))
+           for name, info in inputs["headers"].items()):
+        return "Generated kernel configuration headers changed."
+    previous, actual = inputs["commands"], kernel_cmds(obj)
+    if previous.keys() != actual.keys() or any(
+            input_changed(Path(path), info, actual[path], first_line=True)
+            for path, info in previous.items()):
+        return "Kernel build commands changed."
+    recipe, summary = next(iter(manifest["recipes"].items()))
+    if checkout_input(build, recipe) != summary["checkout"]:
+        return "Devtool kernel checkout appeared, changed, or was removed."
+    if check_drivers(summary, trusted)[1]:
+        return "A validated kernel compiler changed or is no longer safe."
+    return None
+
+
+def merge_database(recipes):
+    by_file = {}
+    duplicates = {}
+    for recipe, details in sorted(recipes.items()):
+        for entry in details.pop("entries"):
+            file = entry["file"]
+            if file in by_file:
+                if file not in duplicates:
+                    duplicates[file] = [by_file[file][0]]
+                duplicates[file].append(recipe)
+                continue
+            by_file[file] = recipe, entry
+    return {file: entry for file, (_, entry) in sorted(by_file.items())}, duplicates
+
+
+def driver_identities(recipes):
+    identities = {}
+    for _, recipe in sorted(recipes.items()):
+            for path, info in recipe["drivers"].items():
+                identities.setdefault(path, []).append(info)
+    return identities
+
+
+def copy_shard(path, target):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return False
+            with target.open("xb") as out:
+                shutil.copyfileobj(source, out)
+    return True
+
+
+def reuse_shards(previous, destination, entries, recipes, old_manifest):
+    cache = previous / SHARD_DIR
+    if any(p.is_symlink() for p in (cache, cache.parent, cache.parent.parent)):
+            return 0
+    if not cache.is_dir():
+            return 0
+
+    old = {entry["file"]: entry for entry in json_read(previous / DATABASE)}
+    old_drivers = driver_identities(old_manifest["recipes"])
+    new_drivers = driver_identities(recipes)
+    changed = {Path(file).name for file in old.keys() | entries.keys()
+                   if old.get(file) != entries.get(file)}
+    for file, entry in entries.items():
+            driver = entry["arguments"][0]
+            new, old_info = new_drivers.get(driver, []), old_drivers.get(driver, [])
+            if len(new) != len(old_info) or any(
+                    not recorded_same_driver(a, b) for a, b in zip(old_info, new)):
+                changed.add(Path(file).name)
+
+    target = destination / SHARD_DIR
+    target.mkdir(parents=True)
+    reused = 0
+    with os.scandir(cache) as scan:
+            for item in scan:
+                match = SHARD_NAME.fullmatch(item.name)
+                if not match or match[1] in changed or not item.is_file(follow_symlinks=False):
+                    continue
+                out = target / item.name
+                try:
+                    # clangd replaces shards by rename; it does not modify the shared inode.
+                    try:
+                        os.link(item.path, out, follow_symlinks=False)
+                    except OSError as error:
+                        if error.errno not in LINK_FALLBACK:
+                            raise
+                        if not copy_shard(item.path, out):
+                            continue
+                except OSError as error:
+                    if error.errno in (errno.ENOENT, errno.ELOOP):
+                        continue  # The old shard disappeared or was replaced during the snapshot.
+                    raise
+                reused += 1
+    return reused
+
+
+def render(result, args):
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True))
+    else:
+        if "recipes" in result:
+            for name, item in sorted(result["recipes"].items()):
+                print(f"{name}: {item['state']}" + (f" — {item['reason']}" if item["reason"] else ""))
+        if "scopes" in result:
+            for scope, item in result["scopes"].items():
+                print(f"{scope}: {item['state']}" + (f" — {item['reason']}" if item["reason"] else ""))
+                if "files" in item:
+                    print(f"  {item['files']} files, {item['rejected']} rejected commands, "
+                          f"{item['reused_shards']} cached index shards reused")
+                    for file, owners in sorted(item["duplicates"].items()):
+                        print(f"  duplicate: {file} ({', '.join(owners)}; kept first)")
+
+
+def retained_recipes(cache, scope, replaced):
+    directory, manifest = current(cache, scope)
+    if not manifest:
+        return {}, None, None
+    recipes = {}
+    for name, summary in manifest["recipes"].items():
+        if name in replaced:
+            continue
+        recipes[name] = dict(summary, entries=json_read(directory / "recipes" / f"{name}.json"))
+    return recipes, manifest, directory
+
+
+def write_scope(cache, scope, build, names, work, layout=None):
+    recipes, previous, previous_dir = retained_recipes(cache, scope, names)
+    if layout:
+        recipes = {}
+    clean_generations(cache, scope)
+    drivers = {}
+    digests = {}
+    with generation(cache, scope) as (destination, publish):
+        kernel = None
+        if layout:
+            name, summary, kernel = collect_kernel(build, layout, destination, drivers, digests)
+            recipes[name] = summary
+            if kernel_state(build, {"kernel": kernel, "recipes": recipes}):
+                raise Problem("kernel inputs changed during indexing; retry when the build is idle")
+        else:
+            for name in names:
+                recipes[name] = collect_recipe(build, name, work.get(name, []), drivers, digests)
+        failures, failed_inputs, rejected = {}, {}, 0
+        checked = {}
+        for name in list(recipes):
+            summary = recipes[name]
+            rejected += summary["rejected"]
+            if name in names and not summary["entries"]:
+                failures[name] = not_indexable(work.get(name, []), summary["checkout"], summary)
+                failed_inputs[name] = {p: info[0] for p, info in summary.get("databases", {}).items()}
+                del recipes[name]
+                continue
+            # Never publish newly unsafe retained commands even if their recipe was not requested.
+            safe, _ = check_drivers(summary, checked, digests)
+            if set(safe) != set(summary["drivers"]):
+                if name in names:
+                    raise Problem(f"compiler changed safety status while indexing {name}")
+                warn(f"{name}: omitting cached commands for a compiler that is no longer safe")
+                summary["entries"] = [entry for entry in summary["entries"]
+                                      if entry["arguments"][0] in safe]
+                # Keep the original input identities so status still marks the recipe stale.
+            if scope == "userspace" and name in names and changed_recipe_inputs(build, name, summary):
+                raise Problem(f"inputs changed while indexing {name}; retry when the build is idle")
+        (destination / "recipes").mkdir()
+        for name, summary in recipes.items():
+            json_write(destination / "recipes" / f"{name}.json", summary["entries"])
+        sync_directory(destination / "recipes")
+        entries, duplicates = merge_database(recipes)
+        count = len(entries)
+        json_write(destination / DATABASE, list(entries.values()))
+        reused = 0
+        if count and previous_dir:
+            reused = reuse_shards(previous_dir, destination, entries, recipes, previous)
+        result = {"state": "indexed" if count else "not-indexable",
+                  "reason": None if count else "; ".join(sorted(set(failures.values()))),
+                  "files": count, "rejected": rejected, "duplicates": duplicates,
+                  "reused_shards": reused}
+        if count or previous or failures:
+            remembered_failures = dict(previous["failures"]) if previous else {}
+            for name in names:
+                remembered_failures.pop(name, None)
+            remembered_failures.update({
+                name: {"reason": reason,
+                       "databases": failed_inputs[name]}
+                for name, reason in failures.items()
+            })
+            json_write(destination / "manifest.json",
+                       {"format": FORMAT, "scope": scope, "build": str(build),
+                        "recipes": recipes, "failures": remembered_failures,
+                        "kernel": kernel, "files": count})
+            publish()
+            result["database_dir"] = str(destination)
+        return result, failures
+
+
+def require_build(string):
+    path = absolute(string)
+    build = build_for(path.resolve()) or build_for(path)
+    if not build:
+        raise Problem(f"not inside a Yocto build (expected conf/ and tmp/): {path}")
+    return build
+
+
+def index(args):
+    build = require_build(args.build)
+    work = discover_work(build)
+    candidates = sorted(set(work) | {p.name for p in children(devtool(build))
+                                    if p.is_dir() and target(p.name)})
+    if not (args.recipe or args.all or args.kernel):
+        raise Problem("select --recipe NAME, --all, or --kernel. Candidates: "
+                      + (", ".join(candidates) or "none"))
+    if args.all and args.recipe:
+        raise Problem("use --all or --recipe, not both")
+    if args.refresh_stale and (not args.recipe or args.kernel):
+        raise Problem("--refresh-stale requires a userspace --recipe")
+    for name in args.recipe:
+        if not target(name):
+            raise Problem(f"not a target recipe name: {name}")
+    cache = build_cache(build)
+    if build_for(cache.resolve()) or under(cache.resolve(), build):
+        raise Problem("cache must be outside the build directory; set XDG_CACHE_HOME")
+    result = {"version": VERSION, "build": str(build), "scopes": {}, "recipes": {}}
+    layouts = kernel_layout(build, work)
+    kernel_names = {recipe for recipe, _, _, _ in layouts}
+    layout = None
+    if args.kernel:
+        if not layouts:
+            raise Problem("no built kernel object directory with .config and a compile command generator")
+        requested = absolute(args.build).resolve()
+        matching = [item for item in layouts if under(requested, item[2]) or under(requested, item[3])]
+        if len(matching or layouts) != 1:
+            raise Problem("multiple kernel builds found; pass one object directory as BUILD: "
+                          + ", ".join(str(item[2]) for item in layouts))
+        layout = (matching or layouts)[0]
+    if set(args.recipe) & kernel_names:
+        raise Problem("use --kernel to index the kernel separately")
+
+    with cache_lock(cache):
+        if args.recipe or args.all:
+            names = set(candidates if args.all else args.recipe)
+            if args.all:
+                _, old = current(cache, "userspace")
+                if old:
+                    names.update(old["recipes"])
+                names -= kernel_names
+            elif args.refresh_stale:
+                _, old = current(cache, "userspace")
+                if old:
+                    trusted, digests = {}, {}
+                    for name, summary in old["recipes"].items():
+                        if name not in names and recipe_state(
+                                build, name, summary, work.get(name, []),
+                                check_drivers(summary, trusted, digests)[1]):
+                            names.add(name)
+            scope, failures = write_scope(cache, "userspace", build, sorted(names), work)
+            result["scopes"]["userspace"] = scope
+            for name in sorted(names):
+                state = "not-indexable" if name in failures else "indexed"
+                result["recipes"][name] = {"state": state, "reason": failures.get(name)}
+                if args.refresh_stale and name not in args.recipe and name in failures:
+                    warn(f"{name}: dropped from the index ({failures[name]})")
+        if layout:
+            scope, _ = write_scope(cache, "kernel", build, [layout[0]], work, layout)
+            result["scopes"]["kernel"] = scope
+    render(result, args)
+    explicit_failure = any(result["recipes"][name]["state"] != "indexed" for name in args.recipe)
+    return int(explicit_failure or any(s["state"] == "not-indexable" for s in result["scopes"].values()))
+
+
+def status(args):
+    build = require_build(args.build)
+    cache = build_cache(build)
+    _, userspace = current(cache, "userspace")
+    _, kernel = current(cache, "kernel")
+    indexed = userspace["recipes"] if userspace else {}
+    work = discover_work(build)
+    names = set(work) | set(indexed) | {p.name for p in children(devtool(build))
+                                       if p.is_dir() and target(p.name)}
+    if kernel and kernel["files"]:
+        names.update(kernel["recipes"])
+    recipes = {}
+    trusted = {}
+    digests = {}
+    kstate = kernel_state(build, kernel, trusted) if kernel and kernel["files"] else None
+    for name in sorted(names):
+        if kernel and kernel["files"] and name in kernel["recipes"]:
+            reason = kstate
+            state = "stale" if reason else "indexed"
+        elif name in indexed:
+            changed = check_drivers(indexed[name], trusted, digests)[1]
+            reason = recipe_state(build, name, indexed[name], work.get(name, []), changed)
+            state = "stale" if reason else "indexed"
+        else:
+            failure = userspace["failures"].get(name) if userspace else None
+            available = {str(path): metadata(path) for w in work.get(name, [])
+                         for path in databases(w)}
+            if available and failure and available == failure["databases"]:
+                state, reason = "not-indexable", failure["reason"]
+            elif available:
+                state, reason = "unindexed", "A compile database is available; run index."
+            else:
+                state = "not-indexable"
+                reason = not_indexable(work.get(name, []), checkout_input(build, name))
+        recipes[name] = {"state": state, "reason": reason}
+    ustate = any(recipes[name]["state"] == "stale" for name in indexed)
+    result = {"version": VERSION, "build": str(build), "recipes": recipes, "scopes": {
+        "userspace": {"state": "stale" if ustate else "indexed" if indexed else "missing",
+                      "reason": "One or more indexed recipes changed." if ustate else None},
+        "kernel": {"state": "stale" if kstate else "indexed" if kernel and kernel["files"] else "missing",
+                   "reason": kstate},
+    }}
+    render(result, args)
+    return 0
+
+
+def file_build(path):
+    real = path.resolve()
+    for candidate in (real, path):
+        build = build_for(candidate)
+        if build:
+            return build, path, real
+    # A checkout may itself be a symlink or live outside the build.
+    for parent in (real, *real.parents):
+        link = parent / "oe-workdir"
+        if link.is_symlink():
+            build = build_for(link.resolve())
+            if build and (devtool(build) / parent.name).resolve() == parent:
+                return build, devtool(build) / parent.name / real.relative_to(parent), real
+    return None, path, real
+
+
+def classify(build, path, real):
+    tree, parts = work_location(build, real)
+    protected = tree is not None
+    checkout = devtool(build)
+    # Preserve a checkout reached through a symlink to the workspace.
+    for candidate in (path, real, path.parent.resolve() / path.name):
+        if under(candidate, checkout):
+            pieces = candidate.relative_to(checkout).parts
+            if pieces and target(pieces[0]):
+                return ("kernel" if pieces[0].startswith("linux-") else "userspace",
+                        pieces[0], (checkout / pieces[0]).resolve(), protected, True)
+    if not tree:
+        tree, parts = work_location(build, path)
+    if tree and tree.name == "work-shared" and len(parts) >= 2:
+        return "kernel", None, tree / parts[0] / "kernel-source", protected, False
+    if tree and tree.name == "work" and len(parts) >= 3:
+        tune, recipe, ver = parts[:3]
+        if target(recipe, tune):
+            workdir = tree / tune / recipe / ver
+            scope = "kernel" if recipe.startswith("linux-") else "userspace"
+            return scope, recipe, source_root(workdir, real), protected, False
+    return None, None, None, protected, False
+
+
+def live_kernel_root(build, path, scope, root):
+    if scope == "kernel" and root and root.name == "kernel-source":
+        return str(root) if root.is_dir() else None
+    tree, _ = work_location(build, path)
+    trees = ([tree.parent / "work-shared"] if tree else []) + [build / "tmp/work-shared"]
+    for shared in trees:
+        if (shared / build.name / "kernel-source").is_dir():
+            return str(shared / build.name / "kernel-source")
+        matches = [p / "kernel-source" for p in children(shared) if (p / "kernel-source").is_dir()]
+        if len(matches) == 1:
+            return str(matches[0])
+    return None
+
+
+def resolve(args):
+    result = dict(version=VERSION, build=None, scope=None, recipe=None, recipe_root=None,
+                  kernel_root=None, protected=False, state="none", reason=None,
+                  database_dir=None, query_drivers=[], index_command=None)
+    try:
+        resolve_file(args, result)
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
+        # Inaccessible and cyclic filesystem paths should not break editor startup.
+        result["state"] = "missing" if result["build"] else "none"
+        result["reason"] = f"Cannot resolve path: {error}"
+    print(json.dumps(result, ensure_ascii=True))
+    return 0
+
+
+def resolve_file(args, result):
+    path = absolute(args.file)
+    build, path, real = file_build(path)
+    if build is None:
+        return
+    scope, name, root, protected, in_checkout = classify(build, path, real)
+    result["protected"] = protected
+    if scope is None:
+        return
+    kernel_root = live_kernel_root(build, real, scope, root)
+    result.update(build=str(build), scope=scope, recipe=name, kernel_root=kernel_root,
+                  recipe_root=str(root) if root else None)
+    result["index_command"] = ["yocto-clangd", "index", str(build)] + (
+        ["--kernel"] if scope == "kernel" else ["--recipe", name])
+    cache = build_cache(build)
+    directory, manifest = current(cache, scope)
+    if scope == "kernel":
+        if kernel_root and not in_checkout:
+            result["recipe_root"] = kernel_root
+        if manifest and manifest["files"]:
+            obj = Path(manifest["kernel"]["object"])
+            if (under(real, obj) or under(path, obj)
+                    or kernel_root == manifest["kernel"]["root"]):
+                if obj.is_dir():
+                    result["index_command"][2] = str(obj)
+        elif kernel_root:
+            layouts = kernel_layout(build)
+            matches = [item for item in layouts if str(item[3]) == kernel_root
+                       or under(real, item[2]) or under(path, item[2])]
+            if len(matches) == 1:
+                result["recipe"] = matches[0][0]
+                if len(layouts) > 1:
+                    result["index_command"][2] = str(matches[0][2])
+    if not manifest or not manifest["files"]:
+        result.update(state="missing", reason=f"No cached {scope} compilation database.")
+        return
+    recipes = manifest["recipes"]
+    trusted = {}
+    digests = {}
+    safe_drivers = {}
+    changed_drivers = {}
+    for recipe, summary in recipes.items():
+        safe, changed_drivers[recipe] = check_drivers(summary, trusted, digests)
+        for driver in summary["drivers"]:
+            safe_drivers[driver] = safe_drivers.get(driver, True) and driver in safe
+    if scope == "kernel":
+        inputs = manifest["kernel"]
+        if (not any(under(real, Path(p)) or under(path, Path(p)) for p in inputs["roots"])
+                and not (name in recipes and in_checkout)):
+            result.update(state="unindexed", reason="The cached database is for a different kernel.")
+            return
+        if name is None:
+            result["recipe"] = next(iter(recipes))
+        reason = kernel_state(build, manifest, trusted)
+    else:
+        work = discover_work(build, recipes.keys())
+        reasons = {recipe: recipe_state(build, recipe, summary, work.get(recipe, []),
+                                        changed_drivers[recipe])
+                   for recipe, summary in recipes.items()}
+        if any(reason for recipe, reason in reasons.items() if recipe != name):
+            result["index_command"].append("--refresh-stale")
+        if name not in recipes:
+            result.update(state="unindexed", reason=f"{name} is not included in the cached database.")
+            return
+        tree, parts = work_location(build, real)
+        if tree and len(parts) >= 4 and parts[3] in {"recipe-sysroot", "recipe-sysroot-native"}:
+            workdir = str(tree.joinpath(*parts[:3]))
+            result["recipe_root"] = recipes[name]["source_roots"].get(workdir, result["recipe_root"])
+        reason = reasons[name]
+        if not reason and in_checkout and not recipes[name]["checkout_built"]:
+            result.update(state="unindexed",
+                          reason="No compile commands from this devtool checkout; it may not be built.")
+            return
+    result.update(state="stale" if reason else "ok", reason=reason,
+                  database_dir=str(directory),
+                  query_drivers=sorted(path for path, safe in safe_drivers.items() if safe))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Exit status: 0 success; 1 index unavailable or operational error; "
+               "2 invalid command line; 130 interrupted.",
+    )
+    commands = parser.add_subparsers(dest="action", required=True)
+    resolver = commands.add_parser("resolve", help="describe the cache and source roots for FILE")
+    resolver.add_argument("file", metavar="FILE")
+    indexer = commands.add_parser("index", help="publish a cache from existing Yocto outputs")
+    indexer.add_argument("build", metavar="BUILD", help="build directory or any path inside it")
+    indexer.add_argument("--recipe", action="append", default=[], metavar="NAME",
+                         help="index this target recipe (repeatable)")
+    indexer.add_argument("--all", action="store_true", help="index all target userspace recipes")
+    indexer.add_argument("--refresh-stale", action="store_true",
+                         help="also refresh cached stale recipes without requiring them to succeed")
+    indexer.add_argument("--kernel", action="store_true", help="index the kernel in a separate scope")
+    report = commands.add_parser("status", help="show indexed, stale and unavailable recipes")
+    report.add_argument("build", metavar="BUILD", help="build directory or any path inside it")
+    for command in (resolver, indexer, report):
+        command.add_argument("--json", action="store_true", help="write machine-readable JSON")
+    args = parser.parse_args()
+    try:
+        return {"resolve": resolve, "index": index, "status": status}[args.action](args)
+    except (Problem, OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        warn(error)
+        return 1
+    except KeyboardInterrupt:
+        warn("interrupted")
+        return 130
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    sys.exit(main())

@@ -111,6 +111,8 @@ upgrading and does not replace a conflicting installed `yq` with `go-yq`.
 On Arch, `west` uses pipx, Copilot CLI and Corepack use npm under `~/.local`,
 and `rustup` comes from pacman unless another Rust toolchain is already available.
 Run `rustup default stable` if no Rust toolchain is configured.
+The separate `rust-analyzer` package provides the editor's LSP server;
+`rustup` selects the toolchain used to build projects.
 `byobu`, `dasel`, and `lstr` are optional AUR packages and are not installed.
 
 Nonminimal macOS and Ubuntu installs use `Brewfile-common` and their
@@ -261,10 +263,113 @@ up unrecorded or locally edited files (up to 4,096 entries and 64 MiB per subtre
 directory removals or replacements are skipped with a message; unrelated files
 still apply.
 
+### Neovim and tmux
+
+On a build host that needs to keep its own shell, Git, SSH and credentials,
+clone the repo, then run `make editor DRYRUN=true` to preview and `make editor`
+to install just the editor profile. It prints the package command if tools are
+missing; it never installs packages or needs age. It keeps its own state in
+`~/.local/state/dotfiles-editor` and stops rather than overwriting local editor
+files. **Do not run `make unlock` on an editor-only host.** Start with `tmux`,
+then type `nvim`. With the full dotfiles, `vim` and `$EDITOR` use Neovim when
+it is installed.
+
+The first Neovim launch needs network access for the locked plugins and
+Tree-sitter parsers. Use Neovim 0.13 or later and tmux 3.4 or later. If Debian's
+packages are older, use the upstream Neovim and Tree-sitter CLI releases and
+install chezmoi from its upstream release. For C/C++ navigation, use Apple
+`clangd` from the Command Line Tools on macOS, `apt install clangd` on
+Debian/Ubuntu, or `pacman -S clang` on Arch. Without `clangd`, text search
+still works.
+`make nvim-update` tests plugin updates in isolation before writing the seed
+lock for review. Neovim keeps its writable copy outside the deployed config.
+Startup uses installed plugins without updating them. When a new seed is
+available, run `:PluginSync` (requires Python 3), then restart Neovim. Sync
+checks every pin before changing checkouts and rebuilds installed parsers.
+If interrupted, rerun `:PluginSync`. If it reports a Git `index.lock`,
+check that no Git process is using that path before removing the lock.
+
+| Key | Action |
+| --- | --- |
+| `Space e` / `Space f f` | Toggle the file tree / find workspace files |
+| `Space s w` / `s r` / `s k` | Search workspace / recipe / kernel (all start with `Space`) |
+| `Space s J` | Search and replace across files |
+| `gd` / `gr` / `Space c r` | Definition / references / rename |
+| `gf` / `Space s b` | Follow an include or class / find BitBake appends |
+| `:YoctoIndex` | Index the current recipe or kernel, then restart its clangd |
+| `Space u f` | Toggle format on save (off initially) |
+| `Space u a` / `Alt-;` / `Alt-l` | Cycle Copilot mode / request or cycle a suggestion / accept |
+| `y` / `Ctrl-h/j/k/l` | Yank to your local terminal clipboard over SSH / move across splits and panes |
+| `Ctrl-b` then `\|`, `-`, or `Ctrl-l` | Split side by side, split top and bottom, or clear the shell |
+
+Copilot starts in manual mode; use `:Copilot auth` only when you want to sign
+in. Inline suggestions are limited to projects. Yocto `tmp/work` and
+`tmp/work-shared` buffers are read-only and reject
+workspace edits. Use a `devtool` checkout to edit. If needed, set
+`vim.g.yocto_clangd_jobs` (default `4`) or `vim.g.yocto_clangd_nice` (default
+`10`) in Neovim before opening source files.
+
+#### Sourcegraph search
+
+Run `:SourcegraphLogin` with your instance URL (for example,
+`https://sourcegraph.example.com`) and an access token. Neovim verifies the
+token before saving it to `~/.config/sourcegraph/editor.json` (mode `0600`,
+not managed by chezmoi). For a private CA, add a `ca` field with its absolute
+PEM path to the JSON file. Use `:SourcegraphContext` to choose a context
+(default: global).
+
+`Space s X` searches for the word or selection literally. `Space s Q` edits
+the full query. `:SourcegraphCancel` stops an in-flight search. In results,
+`Enter` opens the exact revision read-only, `Ctrl-l` opens a matching local
+file if found, `Ctrl-o` opens the web page (copies its URL over SSH), and
+`Ctrl-q` sends file results to quickfix.
+
 ### Helper Scripts
 
 * `scripts/chez.sh`: Wrapper for `init`, `apply`, `diff`, `status`, `verify`,
   `managed`, `cat`, and `add`. Use raw Chezmoi for other commands.
+
+### clangd for Yocto builds
+
+Point `yocto-clangd` at an existing build (a directory with `conf` and `tmp`):
+
+```sh
+yocto-clangd index ~/openbmc/build/qemuarm64 --recipe bmcweb
+yocto-clangd index ~/openbmc/build/qemuarm64 --kernel
+yocto-clangd status ~/openbmc/build/qemuarm64
+yocto-clangd resolve --json path/to/file.cpp
+```
+
+Repeat `--recipe` to index several recipes at once, or use `--all` for all
+available target userspace recipes. Selected recipes replace their prior
+entries without discarding other recipes. For duplicate source files the first
+valid entry wins, ordered by recipe name, then database path, then entry order.
+For each target, the index uses the devtool `oe-workdir` when present or the
+most recently configured work directory. `resolve` reports staleness for the
+open file's recipe; its `index_command` also refreshes any other stale recipes.
+Kernel commands are generated separately; if several kernel builds are found,
+pass the desired kernel object directory with `--kernel`.
+
+The tool never runs BitBake or a compiler and writes only to its own cache
+under `${XDG_CACHE_HOME:-~/.cache}/yocto-clangd`. Re-index after a build or
+devtool change; publishing carries over clangd shards except for new, removed
+or changed compile commands. clangd validates its own shard format. For manual
+clangd use, take `--compile-commands-dir` from `database_dir` and
+`--query-driver` from the comma-joined exact paths in `query_drivers`. Keep
+an empty `.lease-<pid>` in that directory while your client uses it, where
+`<pid>` is that client's process ID. Known compiler wrappers (`ccache`,
+`icecc`, and `distcc`) are bypassed, not passed to clangd. Use only
+trusted builds: clangd can execute those compiler paths, and `--kernel` runs
+the build's own kernel generator. Start with selected recipes and a small
+clangd job count.
+
+The cache drops blanket `-Werror` so Clang-only warnings remain warnings.
+Explicit `-Werror=…` rules and actual compiler errors still appear.
+
+Exit codes: `0` success (including `resolve` for ordinary files), `1` no
+usable requested index or an operational error, `2` command-line usage error,
+and `130` interrupted. Rejected commands are reported without hiding usable
+entries. `status` and `resolve` never rebuild a cache.
 
 ### macOS workspace
 

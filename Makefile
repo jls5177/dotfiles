@@ -31,6 +31,8 @@ help:
 	@echo "  diff         Show pending diffs (unlocked secrets by name only)"
 	@echo "  cat          Show target contents: make cat TARGET=.zshrc"
 	@echo "  verify       Verify the destination matches the chezmoi state"
+	@echo "  editor       Install only Neovim, tmux and editor helpers"
+	@echo "  nvim-update  Update and test the Neovim plugin lock in isolation"
 	@echo "  init         Initialize the chezmoi state/config"
 	@echo "  reinit       Re-run initialization, recreating the config"
 	@echo "  unlock       Unlock and apply secrets (age passphrase once)"
@@ -79,11 +81,14 @@ endif
 
 .PHONY: test
 test:
-	@python3 tests/test_secrets.py
-	@python3 tests/test_profiles.py
-	@python3 tests/test_shells.py
-	@python3 tests/test_packages.py
-	@python3 tests/test_mac_workspace.py
+	@python3 -m unittest discover -s tests -p 'test_*.py'
+
+.PHONY: editor nvim-update
+editor:
+	@python3 scripts/editor.py
+
+nvim-update:
+	@python3 scripts/nvim_update.py
 
 .PHONY: check-packages mas
 check-packages:

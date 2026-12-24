@@ -81,12 +81,7 @@ endif
 
 .PHONY: test
 test:
-	@python3 tests/test_secrets.py
-	@python3 tests/test_profiles.py
-	@python3 tests/test_shells.py
-	@python3 tests/test_packages.py
-	@python3 tests/test_mac_workspace.py
-	@python3 tests/test_nvim.py
+	@python3 -m unittest discover -s tests -p 'test_*.py'
 
 .PHONY: editor nvim-update
 editor:

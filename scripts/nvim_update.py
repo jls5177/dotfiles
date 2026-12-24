@@ -86,6 +86,8 @@ def main():
         end); if not ok then io.stderr:write(tostring(err) .. "\\n"); vim.cmd.cquit() end""".replace("\n", " "))
         subprocess.run([sys.executable, str(ROOT / "tests/test_nvim.py"), "NeovimTests"],
                        cwd=ROOT, env={**env, "NVIM_BIN": nvim}, check=True)
+        subprocess.run([sys.executable, str(ROOT / "tests/test_sourcegraph.py")],
+                       cwd=ROOT, env={**env, "NVIM_BIN": nvim}, check=True)
         if formatted != SEED.read_text():
             candidate = stage / "readonly_lazy-lock.json"
             candidate.write_text(formatted)

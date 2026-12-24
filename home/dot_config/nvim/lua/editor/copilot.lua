@@ -23,7 +23,7 @@ end
 function M.allowed(buf)
   local path = vim.api.nvim_buf_get_name(buf)
   return vim.bo[buf].buftype == "" and vim.bo[buf].buflisted and path ~= ""
-    and not secret(path) and not secret(real(path))
+    and not secret(path) and not secret(real(path)) and not require("editor.sg_client").is_config(path)
 end
 
 function M.should_attach(buf)

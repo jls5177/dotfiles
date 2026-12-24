@@ -299,6 +299,21 @@ workspace edits. Use a `devtool` checkout to edit. If needed, set
 `vim.g.yocto_clangd_jobs` (default `4`) or `vim.g.yocto_clangd_nice` (default
 `10`) in Neovim before opening source files.
 
+#### Sourcegraph search
+
+Run `:SourcegraphLogin` with your instance URL (for example,
+`https://sourcegraph.example.com`) and an access token. Neovim verifies the
+token before saving it to `~/.config/sourcegraph/editor.json` (mode `0600`,
+not managed by chezmoi). For a private CA, add a `ca` field with its absolute
+PEM path to the JSON file. Use `:SourcegraphContext` to choose a context
+(default: global).
+
+`Space s X` searches for the word or selection literally. `Space s Q` edits
+the full query. `:SourcegraphCancel` stops an in-flight search. In results,
+`Enter` opens the exact revision read-only, `Ctrl-l` opens a matching local
+file if found, `Ctrl-o` opens the web page (copies its URL over SSH), and
+`Ctrl-q` sends file results to quickfix.
+
 ### Helper Scripts
 
 * `scripts/chez.sh`: Wrapper for `init`, `apply`, `diff`, `status`, `verify`,

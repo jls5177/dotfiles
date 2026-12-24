@@ -2,6 +2,22 @@ local M = {}
 local notified, indexing = {}, {}
 local clangd
 
+local function executable()
+  local name = vim.g.yocto_clangd_executable or (clangd and clangd.cmd[1]) or "clangd"
+  if vim.fn.executable(name) == 0 then
+    return nil
+  end
+  -- macOS may expose an xcrun shim even without the Command Line Tools.
+  if name == "clangd" and vim.fn.exepath(name) == "/usr/bin/clangd" and vim.uv.os_uname().sysname == "Darwin" then
+    local found = vim.system({ "xcrun", "--find", "clangd" }, { text = true }):wait()
+    if found.code ~= 0 then
+      return nil
+    end
+    return vim.trim(found.stdout)
+  end
+  return name
+end
+
 local function helper()
   local cmd = vim.g.yocto_clangd_cmd or "yocto-clangd"
   if vim.fn.executable(cmd) == 1 then
@@ -49,9 +65,9 @@ local function notice(info)
   vim.notify(status, vim.log.levels.WARN)
 end
 
-local function command(config, info)
+local function command(config, info, binary)
   local cmd = vim.deepcopy(config.cmd)
-  cmd[1] = vim.g.yocto_clangd_executable or cmd[1]
+  cmd[1] = binary
   cmd[#cmd + 1] = "-j=" .. (vim.g.yocto_clangd_jobs or 4)
   if info.database_dir then
     cmd[#cmd + 1] = "--compile-commands-dir=" .. info.database_dir
@@ -74,6 +90,10 @@ function M.attach(buf, resolved)
   end
   local path = vim.api.nvim_buf_get_name(buf)
   if path == "" then
+    return
+  end
+  local binary = executable()
+  if not binary then
     return
   end
   local info = resolved or M.resolve(path)
@@ -108,11 +128,7 @@ function M.attach(buf, resolved)
   end
 
   local config = vim.deepcopy(clangd)
-  config.cmd = command(config, info)
-  local executable = vim.g.yocto_clangd_executable or clangd.cmd[1]
-  if vim.fn.executable(executable) == 0 then
-    return
-  end
+  config.cmd = command(config, info, binary)
   config.root_dir = info.build or vim.fs.root(buf, config.root_markers)
   config._yocto_database = info.database_dir
   config._yocto_build = info.build

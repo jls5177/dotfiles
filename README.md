@@ -111,6 +111,8 @@ upgrading and does not replace a conflicting installed `yq` with `go-yq`.
 On Arch, `west` uses pipx, Copilot CLI and Corepack use npm under `~/.local`,
 and `rustup` comes from pacman unless another Rust toolchain is already available.
 Run `rustup default stable` if no Rust toolchain is configured.
+The separate `rust-analyzer` package provides the editor's LSP server;
+`rustup` selects the toolchain used to build projects.
 `byobu`, `dasel`, and `lstr` are optional AUR packages and are not installed.
 
 Nonminimal macOS and Ubuntu installs use `Brewfile-common` and their
@@ -272,8 +274,10 @@ it is installed.
 The first Neovim launch needs network access for the locked plugins and
 Tree-sitter parsers. Use Neovim 0.13 or later and tmux 3.4 or later. If Debian's
 packages are older, use the upstream Neovim and Tree-sitter CLI releases and
-install chezmoi from its upstream release. On macOS, make sure `clangd` on
-`PATH` is the one you intend to use (Homebrew LLVM supplies it).
+install chezmoi from its upstream release. For C/C++ navigation, use Apple
+`clangd` from the Command Line Tools on macOS, `apt install clangd` on
+Debian/Ubuntu, or `pacman -S clang` on Arch. Without `clangd`, text search
+still works.
 `make nvim-update` tests plugin updates in isolation before writing the seed
 lock for review. Neovim keeps its writable copy outside the deployed config.
 

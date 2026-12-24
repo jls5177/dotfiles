@@ -29,7 +29,6 @@ TOOLS = (
     (("rg",), None, "ripgrep", "ripgrep", "ripgrep"),
     (("fzf",), (0, 59), "fzf", "fzf", "fzf"),
     (("fd", "fdfind"), None, "fd", "fd", "fd-find"),
-    (("clangd",), None, "clang", "llvm", "clangd"),
     (("tree-sitter",), (0, 26, 1), "tree-sitter-cli", "tree-sitter-cli", "tree-sitter-cli"),
     (("cc",), None, "gcc", None, "build-essential"),
     (("curl",), None, "curl", "curl", "curl"),
@@ -93,6 +92,20 @@ def prerequisites():
         print("  Install chezmoi from its upstream release (not packaged in Debian stable).", file=sys.stderr)
     print("If your package manager lacks the required version, use the matching upstream release.", file=sys.stderr)
     raise SystemExit(1)
+
+
+def clangd_hint():
+    if shutil.which("clangd"):
+        return
+    if sys.platform == "darwin":
+        hint = "xcode-select --install"
+    elif shutil.which("pacman"):
+        hint = "sudo pacman -S --needed clang"
+    elif shutil.which("apt-get"):
+        hint = "sudo apt-get install clangd"
+    else:
+        return
+    print(f"Optional C/C++ navigation (clangd): {hint}", file=sys.stderr)
 
 
 def payload():
@@ -204,6 +217,7 @@ def main():
     if state.is_symlink() or unsafe_parent(home, state):
         sys.exit("Refusing unsafe editor state directory.")
     prerequisites()
+    clangd_hint()
     if os.environ.get("DRYRUN") == "true":
         apply(home, state, True)
     else:

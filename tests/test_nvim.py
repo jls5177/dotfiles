@@ -273,6 +273,12 @@ class NeovimTests(Profile):
           assert(vim.wait(5000, function() return client(unindexed) and client(unindexed).id ~= previous end))
           local normal = open("plain/a.c")
           assert(not attached(normal).config._yocto_database)
+          vim.g.yocto_clangd_executable = root .. "/no-clangd"
+          local previous_notices = #notices
+          local absent = open("build/alpha/workspace/sources/missing/no-clangd.c")
+          assert(not client(absent))
+          same(#notices, previous_notices)
+          vim.g.yocto_clangd_executable = nil
           local protected = open("alias.c")
           assert(vim.bo[protected].readonly and not vim.bo[protected].modifiable)
           vim.g.yocto_clangd_cmd = root .. "/absent"

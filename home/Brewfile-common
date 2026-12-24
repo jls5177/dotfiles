@@ -41,7 +41,6 @@ brew "fzf"
 brew "neovim"
 brew "lazygit"
 brew "tree-sitter-cli"
-brew "llvm"          # clangd
 brew "bash-language-server"
 brew "gopls"
 brew "lua-language-server"

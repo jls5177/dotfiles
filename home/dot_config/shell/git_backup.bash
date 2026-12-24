@@ -1,7 +1,8 @@
 git-backup() {
     local root="${1:-.}" group="${2:-backup}" host="${DOTFILES_GIT_BACKUP_HOST:-}"
     local assignment gitdir repo dest url branch default branches tags origin head
-    local found=0 pushed=0 skipped=0 failed=0
+    local entry label picked rc index=0 pushed=0 failed=0
+    local -a entries labels failures
     if [[ -z "$host" ]]; then
         # shellcheck source=/dev/null
         source "$HOME/.config/shell/env-data.bash"
@@ -18,12 +19,16 @@ git-backup() {
         return 2
     fi
     if ! command -v gum >/dev/null 2>&1; then
-        printf '%s\n' 'git-backup requires gum for interactive push confirmation.' >&2
+        printf '%s\n' 'git-backup requires gum for interactive repository selection.' >&2
         return 2
     fi
     root="$(cd -- "$root" && pwd -P)" || return
+    # zsh also sources this file: brace variables before ":" (zsh parses $name:r as
+    # a modifier) and avoid numeric array subscripts (zsh arrays start at 1).
+    entries=()
+    labels=()
+    failures=()
     while IFS= read -r -d '' gitdir; do
-        found=$((found + 1))
         repo="${gitdir%/.git}"
         branches="$(git -C "$repo" for-each-ref refs/heads | wc -l)"
         tags="$(git -C "$repo" for-each-ref refs/tags | wc -l)"
@@ -31,39 +36,69 @@ git-backup() {
         head="$(git -C "$repo" symbolic-ref -q --short HEAD)" || head=""
         default=""
         for branch in "${origin#origin/}" dev main master mainline "$head"; do
-            if [[ -n "$branch" ]] && git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
+            if [[ -n "$branch" ]] && git -C "$repo" show-ref --verify --quiet "refs/heads/${branch}"; then
                 default="$branch"
                 break
             fi
         done
         if [[ -z "$default" ]]; then
             printf 'Skipping %s: no usable local branch\n' "$repo"
-            skipped=$((skipped + 1))
             continue
         fi
-        case "$(gum choose --header "$repo [$default, $((branches)) branches, $((tags)) tags]" Push Skip Quit </dev/tty)" in
-            Push) ;;
-            Skip) skipped=$((skipped + 1)); continue ;;
-            *) break ;;
+        index=$((index + 1))
+        label="${repo#"${root%/}"/}"
+        [[ "$repo" != "$root" ]] || label="${repo##*/}"
+        entries+=("${default}"$'\t'"${repo}")
+        labels+=("${index}. ${label} [${default}, $((branches)) branches, $((tags)) tags]")
+    done < <(find "$root" -mindepth 1 -type d -name .git -prune -print0 | sort -z)
+    if [[ "$index" == 0 ]]; then
+        printf 'No repositories to back up under %s\n' "$root"
+        return 0
+    fi
+
+    picked="$(gum choose --no-limit --height "${GUM_CHOOSE_HEIGHT:-20}" \
+        --header 'Repositories to push (x: toggle, ctrl+a: all/none, enter: continue, esc: cancel)' \
+        "${labels[@]}" </dev/tty)" || picked=""
+    if [[ -z "$picked" ]]; then
+        printf '%s\n' 'Nothing selected.'
+        return 0
+    fi
+
+    index=0
+    for entry in "${entries[@]}"; do
+        index=$((index + 1))
+        case $'\n'"$picked" in
+            *$'\n'"${index}. "*) ;;
+            *) continue ;;
         esac
-        dest="$(gum input --header 'group/subgroup/repo' --value "$group/${repo##*/}" </dev/tty)" || dest=""
+        default="${entry%%$'\t'*}"
+        repo="${entry#*$'\t'}"
+        rc=0
+        dest="$(gum input --header "${repo}: group/subgroup/repo (esc: skip, ctrl+c: stop)" \
+            --value "${group}/${repo##*/}" </dev/tty)" || rc=$?
+        [[ "$rc" != 130 ]] || break
+        [[ "$rc" == 0 ]] || continue
         dest="${dest#/}"
         dest="${dest%.git}"
         if [[ "$dest" != */* || "$dest" == *[!a-zA-Z0-9_./-]* ]]; then
-            skipped=$((skipped + 1))
+            printf 'Skipping %s: invalid destination "%s"\n' "$repo" "$dest" >&2
             continue
         fi
         group="${dest%/*}"
         url="git@${host}:${dest}.git"
         printf '\n%s -> %s\n' "$repo" "$url"
-        if git -C "$repo" push --recurse-submodules=no "$url" "refs/heads/$default:refs/heads/$default" &&
+        if git -C "$repo" push --recurse-submodules=no "$url" "refs/heads/${default}:refs/heads/${default}" &&
            git -C "$repo" push --recurse-submodules=no "$url" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'; then
             pushed=$((pushed + 1))
         else
-            printf 'Backup failed: %s\n' "$repo" >&2
             failed=$((failed + 1))
+            failures+=("$repo")
         fi
-    done < <(find "$root" -mindepth 1 -type d -name .git -prune -print0)
-    printf '\nFound: %s  Pushed: %s  Skipped: %s  Failed: %s\n' "$found" "$pushed" "$skipped" "$failed"
-    [[ "$failed" == 0 ]]
+    done
+    printf '\nFound: %s  Pushed: %s  Skipped: %s  Failed: %s\n' \
+        "${#entries[@]}" "$pushed" "$((${#entries[@]} - pushed - failed))" "$failed"
+    if [[ "$failed" != 0 ]]; then
+        printf 'Backup failed: %s\n' "${failures[@]}" >&2
+        return 1
+    fi
 }

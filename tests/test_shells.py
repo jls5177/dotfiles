@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Isolated deployment tests; never install packages or decrypt real secrets."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import pty
 import shutil
 import subprocess
 import tempfile
+import termios
 import unittest
 
 
@@ -416,6 +418,56 @@ fi''')
                                   check=False)
         self.assertEqual(result.returncode, 2)
         self.assertIn("DOTFILES_GIT_BACKUP_HOST", result.stderr)
+
+    def test_git_backup_pushes_only_checked_repositories(self):
+        repos = self.base / "repos"
+        remotes = self.base / "remotes"
+        self.env.update(
+            DOTFILES_GIT_BACKUP_HOST="backup.test", GUM_LOG=str(self.base / "gum.log"),
+            GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
+        for key, value in (("user.name", "Test"), ("user.email", "test@example.org"),
+                           (f"url.{remotes}/.insteadOf", "git@backup.test:")):
+            self.run_command(["git", "config", "--global", key, value])
+        for name in ("broken", "checked", "unchecked"):
+            repo = repos / name
+            self.run_command(["git", "init", "-q", repo])
+            self.run_command(["git", "-C", repo, "symbolic-ref", "HEAD", "refs/heads/master"])
+            self.run_command(["git", "-C", repo, "commit", "-q", "--allow-empty", "-m", "x"])
+            self.run_command(["git", "-C", repo, "branch", "dev/topic"])
+            self.run_command(["git", "-C", repo, "tag", "v1"])
+        self.stub("gum", '''
+printf '%s\\n' "$*" >> "$GUM_LOG"
+if [ "$1" = choose ]; then
+  for arg; do case "$arg" in *". broken "*|*". checked "*) printf '%s\\n' "$arg" ;; esac; done
+else
+  for arg; do last="$arg"; done
+  printf '%s\\n' "$last"
+fi''')
+        library = ROOT / "home/dot_config/shell/git_backup.bash"
+        for shell in (["bash", "-c"], ["zsh", "-fc"]):
+            with self.subTest(shell=shell[0]):
+                shutil.rmtree(remotes, ignore_errors=True)
+                for name in ("checked", "unchecked"):
+                    self.run_command(["git", "init", "-q", "--bare", remotes / f"team/{name}.git"])
+                master, slave = pty.openpty()
+                try:
+                    result = self.run_command(
+                        [*shell, 'source "$1"; git-backup "$2" team', "test", library, repos],
+                        stdin=slave, check=False, timeout=30, start_new_session=True,
+                        preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+                finally:
+                    os.close(slave)
+                    os.close(master)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, output)
+                self.assertIn("Found: 3  Pushed: 1  Skipped: 1  Failed: 1", output)
+                self.assertIn(f"Backup failed: {repos.resolve()}/broken", output)
+                for name, refs in (("checked", ["refs/heads/dev/topic", "refs/heads/master",
+                                                "refs/tags/v1"]), ("unchecked", [])):
+                    pushed = self.run_command(["git", f"--git-dir={remotes}/team/{name}.git",
+                                               "for-each-ref", "--format=%(refname)"])
+                    self.assertEqual(pushed.stdout.split(), refs)
+        self.assertNotIn("--selected", Path(self.env["GUM_LOG"]).read_text())
 
     def test_git_gen_commit_drafts_without_committing_or_downloading(self):
         self.deploy()

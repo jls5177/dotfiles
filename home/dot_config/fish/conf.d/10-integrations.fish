@@ -25,16 +25,9 @@ if command -q fzf
         echo "dotfiles: fzf needs version 0.48+ or its Fish key-bindings.fish" >&2
     end
 end
-if command -q pipx
-    set -l register (command -s register-python-argcomplete)
-    if test -z "$register"; and command -q brew
-        set register (brew --prefix pipx)/libexec/bin/register-python-argcomplete
-    end
-    if test -x "$register"
-        "$register" --shell fish pipx | source
-    else
-        echo "dotfiles: pipx completions require register-python-argcomplete (argcomplete)" >&2
-    end
+# Homebrew's pipx installs its own completions. Elsewhere, use argcomplete if it is available.
+if command -q pipx; and command -q register-python-argcomplete; and not command -q brew
+    register-python-argcomplete --shell fish pipx | source
 end
 if test "$TERM_PROGRAM" = vscode; and command -q code
     set -l integration (code --locate-shell-integration-path fish)

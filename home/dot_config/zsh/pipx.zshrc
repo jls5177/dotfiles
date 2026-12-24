@@ -1,12 +1,7 @@
-# Enable pipx completions
-if command -v pipx &>/dev/null; then
-  _PIPX_LIBEXEC="$(dirname "$(readlink -f "$(which pipx)")")/../libexec/bin"
-  if [[ -x "$_PIPX_LIBEXEC/register-python-argcomplete" ]]; then
-    eval "$("$_PIPX_LIBEXEC/register-python-argcomplete" pipx)"
-  else
-    eval "$(register-python-argcomplete pipx)"
-  fi
-  unset _PIPX_LIBEXEC
+# Homebrew's pipx installs its own completions. Elsewhere, use argcomplete if it is available.
+if (( ! $+functions[_pipx] )) && command -v pipx >/dev/null 2>&1 &&
+    command -v register-python-argcomplete >/dev/null 2>&1; then
+  eval "$(register-python-argcomplete pipx)"
 fi
 
 #eval "$(_PYMCTP_COMPLETE=zsh_source pymctp)"

@@ -32,6 +32,31 @@ function M.should_attach(buf)
 end
 
 function M.guard()
+  local suggestion = require("copilot.suggestion")
+  local setup = suggestion.setup
+  suggestion.setup = function()
+    setup()
+    -- Upstream refreshes requested suggestions on cursor movement even with
+    -- auto_trigger=false; gate all suggestion-producing events on inline mode.
+    for _, autocmd in ipairs(vim.api.nvim_get_autocmds({
+      group = "copilot.suggestion",
+      event = { "InsertEnter", "BufEnter", "CursorMovedI", "TextChangedP" },
+    })) do
+      local callback = autocmd.callback
+      if callback then
+        vim.api.nvim_del_autocmd(autocmd.id)
+        vim.api.nvim_create_autocmd(autocmd.event, {
+          group = autocmd.group,
+          desc = autocmd.desc,
+          callback = function(event)
+            if M.mode() == "inline" and M.allowed(event.buf) then
+              callback(event)
+            end
+          end,
+        })
+      end
+    end
+  end
   local client = require("copilot.client")
   local attach = client.buf_attach
   client.buf_attach = function(force, buf)
@@ -141,6 +166,16 @@ function M.setup()
     callback = function(event)
       requested[event.buf] = nil
       if M.mode() ~= "inline" and package.loaded["copilot.client"] then
+        require("copilot.client").buf_detach_if_attached(event.buf)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChangedP" }, {
+    group = group,
+    callback = function(event)
+      if M.mode() == "manual" and requested[event.buf] then
+        requested[event.buf] = nil
+        require("copilot.suggestion").dismiss()
         require("copilot.client").buf_detach_if_attached(event.buf)
       end
     end,

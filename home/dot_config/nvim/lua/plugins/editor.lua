@@ -41,6 +41,7 @@ return {
       suggestion = {
         enabled = true,
         auto_trigger = false,
+        trigger_on_accept = false,
         keymap = { accept = false, next = false, prev = false },
       },
     },

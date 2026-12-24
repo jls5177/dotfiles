@@ -363,30 +363,46 @@ class NeovimTests(Profile):
           local copilot = require("editor.copilot")
           local attachments = {}
           local enabled = true
+          local refreshed = 0
           package.loaded.lazy = { load = function() end }
           package.loaded["copilot.client"] = {
             buf_attach = function(_, buf) attachments[buf] = true end,
             buf_detach_if_attached = function(buf) attachments[buf] = nil end,
             is_disabled = function() return not enabled end,
           }
-          package.loaded["copilot.suggestion"] = { dismiss = function() end }
+          package.loaded["copilot.suggestion"] = {
+            dismiss = function() end,
+            setup = function()
+              local group = vim.api.nvim_create_augroup("copilot.suggestion", { clear = true })
+              vim.api.nvim_create_autocmd("CursorMovedI", {
+                group = group, callback = function() refreshed = refreshed + 1 end,
+              })
+            end,
+          }
           package.loaded["copilot.command"] = {
             enable = function() enabled = true end, disable = function() enabled = false end,
           }
           copilot.guard()
+          require("copilot.suggestion").setup()
           copilot.setup()
           local buf = open("source.c")
           local client = require("copilot.client")
           same(copilot.mode(), "manual")
           client.buf_attach(false, buf)
           assert(not attachments[buf] and not vim.b.copilot_suggestion_auto_trigger)
+          vim.api.nvim_exec_autocmds("CursorMovedI", {})
+          same(refreshed, 0)
           copilot.cycle()
           assert(attachments[buf] and vim.b.copilot_suggestion_auto_trigger)
+          vim.api.nvim_exec_autocmds("CursorMovedI", {})
+          same(refreshed, 1)
           for _, secret in ipairs({".env.dev", "identity.age", "key.pem", "id.key", ".netrc", "credentials",
             "vault.json", "vault/anything", "home/.ssh/passphrase", "symlink.c"}) do
             local hidden = open(secret)
             client.buf_attach(true, hidden)
             assert(not attachments[hidden], secret)
+            vim.api.nvim_exec_autocmds("CursorMovedI", {})
+            same(refreshed, 1)
           end
           copilot.cycle()
           same(copilot.mode(), "off")

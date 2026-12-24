@@ -363,11 +363,90 @@ if marker:
     Path(marker).touch()
     time.sleep(25)
 entries = [{{'directory': a.d, 'file': {str(source)!r}, 'arguments': [
-    {cc.name!r}, '-mabi=lp64', '-nostdinc', '-fconserve-stack', '-c', {str(source)!r}
+    {cc.name!r}, '-mabi=lp64', '-nostdinc', '-fconserve-stack', '-I./include',
+    '-I' + {str(root / "include")!r}, '-DOTHER=' + {str(root)!r} + '-old', '-c', {str(source)!r}
 ]}}]
 Path(a.o).write_text(json.dumps(entries))
 """)
         return obj, cmd, source, header
+
+    def set_version(self, tree, version):
+        numbers = zip(("VERSION", "PATCHLEVEL", "SUBLEVEL"), version.split("."))
+        write(tree / "Kbuild")
+        write(tree / "Makefile", "# SPDX\n" + "".join(f"{name} = {value}\n" for name, value in numbers))
+
+    def make_checkout(self, path, version="6.1.51"):
+        checkout = self.root / path
+        write(checkout / "drivers/demo.c")
+        write(checkout / "drivers/new.c")
+        write(checkout / "include/demo.h")
+        self.set_version(checkout, version)
+        return checkout
+
+    def test_kernel_checkout_uses_the_settings_of_a_matching_build(self):
+        obj, cmd, source, _ = self.make_kernel()
+        kernel = source.parents[1]
+        self.set_version(kernel, "6.1.51")
+        checkout = self.make_checkout("workspace one/linux tree", "6.1.60")
+        files = sorted(checkout.rglob("*"))
+        r = self.resolve(checkout / "drivers/new.c")
+        self.assertEqual((r["state"], r["build"], r["source"], r["protected"]),
+                         ("missing", str(self.build), str(checkout), False))
+        self.assertEqual(r["index_command"][1:], ["index", str(obj), "--kernel", "--source", str(checkout)])
+        self.run_tool(*r["index_command"][1:])
+        for name in ("drivers/demo.c", "drivers/new.c", "include/demo.h"):
+            r = self.resolve(checkout / name)
+            self.assertEqual((r["state"], r["scope"], r["kernel_root"]), ("ok", "kernel", str(checkout)))
+        entry, = self.read_scope(r)
+        self.assertEqual((entry["file"], entry["directory"]), (str(checkout / "drivers/demo.c"), str(obj)))
+        self.assertIn("-I./include", entry["arguments"], "generated headers come from the build")
+        self.assertIn(f"-I{checkout}/include", entry["arguments"])
+        self.assertIn(f"-DOTHER={kernel}-old", entry["arguments"], "a longer name was rewritten")
+        self.assertIn(str(self.build), entry["arguments"][0])
+        self.assertEqual(sorted(checkout.rglob("*")), files, "the checkout was changed")
+        self.assertEqual(self.resolve(source)["state"], "missing", "the build's own kernel index is separate")
+
+        write(cmd, "different command\n")
+        self.assertEqual(self.resolve(checkout / "drivers/demo.c")["state"], "stale")
+        self.set_version(checkout, "6.18.0")
+        r = self.resolve(checkout / "drivers/demo.c")
+        self.assertEqual((r["state"], r["index_command"], r["database_dir"]), ("missing", None, None))
+        self.assertIn("6.18", r["reason"])
+        self.assertIn("would not fit", self.run_tool("index", obj, "--kernel", "--source", checkout, exit=1).stderr)
+        self.assertIn("leave out --source", self.run_tool("index", obj, "--kernel", "--source", kernel, exit=1).stderr)
+        self.run_tool("index", obj, "--recipe", "x", "--source", checkout, exit=1)
+
+    def test_kernel_checkout_offers_builds_and_leaves_ordinary_trees_alone(self):
+        alone = self.make_checkout("elsewhere/linux")
+        r = self.resolve(alone / "drivers/demo.c")
+        self.assertEqual((r["state"], r["build"], r["choices"]), ("none", None, []))
+        self.assertIn("--source", r["reason"])
+        first = self.build
+        checkout = self.make_checkout("workspace one/linux")
+        objects = []
+        for name, version in (("qemuarm64", "6.1.51"), ("newer", "6.1.99"), ("other", "6.18.1")):
+            self.build = first.parent / name
+            (self.build / "conf").mkdir(parents=True, exist_ok=True)
+            (self.build / "tmp").mkdir(exist_ok=True)
+            obj, _, source, _ = self.make_kernel()
+            self.set_version(source.parents[1], version)
+            objects.append((obj, source.parents[1]))
+        r = self.resolve(checkout / "drivers/demo.c")
+        self.assertEqual([(c["kernel"], c["object"]) for c in r["choices"]],
+                         [("6.1.51", str(objects[0][0])), ("6.1.99", str(objects[1][0]))])
+        self.assertIsNone(r["index_command"])
+        self.run_tool("index", objects[1][0], "--kernel", "--source", checkout)
+        r = self.resolve(checkout / "drivers/demo.c")
+        self.assertEqual((r["state"], r["build"], r["choices"]), ("ok", str(first.parent / "newer"), []))
+        again = json.loads(self.run_tool("resolve", "--choices", "--json", checkout / "drivers/demo.c").stdout)
+        self.assertEqual(len(again["choices"]), 2)
+        shutil.rmtree(objects[1][0])
+        self.assertEqual(self.resolve(checkout / "drivers/demo.c")["state"], "missing", "its build is gone")
+        write(checkout / ".git/config", f'[remote "origin"]\n\turl = {objects[0][1]}\n')
+        self.assertEqual(self.resolve(checkout / "drivers/demo.c")["build"], str(first), "cloned from this build")
+        own = self.make_checkout("workspace one/configured")
+        write(own / "compile_commands.json", "[]")
+        self.assertEqual(self.resolve(own / "drivers/demo.c")["state"], "none")
 
     def test_kernel_separate_scope_and_detects_build_changes(self):
         _, user, _, _, _ = self.make_recipe()

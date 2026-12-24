@@ -287,6 +287,80 @@ class NeovimTests(Profile):
           assert(notice and notice:find("project", 1, true))
         """)
 
+    def test_kernel_checkout_chooses_a_build_and_keeps_its_own_clangd(self):
+        self.file("ws/linux/a.c")
+        self.file("ws/build/one/tmp/work-shared/m/kernel-source/a.c")
+        for name in ("checkout-db", "build-db"):
+            (self.base / name).mkdir()
+        self.script("yocto-clangd", f"""\
+            #!{sys.executable}
+            import json, os, pathlib, sys
+            root = pathlib.Path(os.environ["TEST_ROOT"])
+            args = sys.argv[1:]
+            with open(root / "calls", "a") as calls:
+                calls.write(json.dumps(args) + "\\n")
+            if args[0] == "index":
+                print(json.dumps({{"scopes": {{"kernel": {{"database_dir": str(root / "checkout-db")}}}}}}))
+                sys.exit()
+            info = {{"version": 1, "scope": "kernel", "build": str(root / "ws/build/one"), "query_drivers": [],
+                     "state": "ok", "database_dir": str(root / "build-db"), "index_command": None, "choices": []}}
+            if "/ws/linux/" in args[-1]:
+                info.update(source=str(root / "ws/linux"), database_dir=str(root / "checkout-db"))
+                if "--choices" in args or not any('"index"' in call for call in open(root / "calls")):
+                    info.update(state="missing", build=None, database_dir=None, reason="not indexed", choices=[
+                        {{"build": "/b/one", "object": "/b/one/obj", "kernel": "6.1.51", "recipe": "linux-demo"}},
+                        {{"build": "/b/two", "object": "/b/two/obj", "kernel": "6.1.99", "recipe": "linux-demo"}}])
+            print(json.dumps(info))
+        """)
+        self.script("clangd", f"""\
+            #!{sys.executable}
+            import json, sys
+            inp, out = sys.stdin.buffer, sys.stdout.buffer
+            while line := inp.readline():
+                size = int(line.split(b":")[1])
+                while inp.readline().strip():
+                    pass
+                msg = json.loads(inp.read(size))
+                if msg.get("method") == "exit":
+                    break
+                if "id" in msg:
+                    payload = json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"capabilities": {{}}}}}}).encode()
+                    out.write(f"Content-Length: {{len(payload)}}\\r\\n\\r\\n".encode() + payload)
+                    out.flush()
+        """)
+        self.lua("""
+          local notices, labels = {}, nil
+          vim.notify = function(message) notices[#notices + 1] = message end
+          vim.ui.select = function(items, opts, done)
+            labels = vim.tbl_map(opts.format_item, items)
+            done(items[2])
+          end
+          local yocto = require("editor.yocto")
+          require("config.autocmds")
+          yocto.setup("clangd", { cmd = { "clangd" }, filetypes = { "c" }, root_markers = { ".git" } })
+          local function client(buf) return vim.lsp.get_clients({ bufnr = buf, name = "clangd" })[1] end
+          local function calls()
+            return vim.tbl_map(vim.json.decode, vim.fn.readfile(root .. "/calls"))
+          end
+          local built = open("ws/build/one/tmp/work-shared/m/kernel-source/a.c")
+          assert(vim.wait(5000, function() return client(built) end))
+          local first = client(built).id
+          local buf = open("ws/linux/a.c")
+          assert(vim.wait(5000, function() return #notices > 0 end))
+          assert(notices[#notices]:find("choose a build", 1, true), notices[#notices])
+          assert(not client(buf), "clangd started without any settings")
+          vim.cmd("YoctoIndex")
+          assert(vim.wait(5000, function() return client(buf) end), vim.inspect(notices))
+          same(labels, { "one  (Linux 6.1.51, linux-demo)", "two  (Linux 6.1.99, linux-demo)" })
+          local index = vim.tbl_filter(function(call) return call[1] == "index" end, calls())
+          same(index, { { "index", "/b/two/obj", "--kernel", "--source", root .. "/ws/linux", "--json" } })
+          assert(client(buf).id ~= first and client(built).id == first, "the two kernels shared or replaced a clangd")
+          same(client(buf).config.root_dir, root .. "/ws/linux")
+          labels = nil
+          vim.cmd("YoctoIndex!")
+          assert(vim.wait(5000, function() return labels end), "! did not ask again")
+        """)
+
     def test_client_scopes_protection_rename_and_index(self):
         for relative in ("build/alpha/workspace/sources/one/a.c", "build/alpha/workspace/sources/two/a.c",
                          "build/alpha/tmp/work-shared/linux/k.c", "build/beta/workspace/sources/one/a.c",

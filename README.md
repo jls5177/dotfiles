@@ -301,7 +301,7 @@ check that no Git process is using that path before removing the lock.
 | `gd` / `gr` / `Space c r` | Definition / references / rename |
 | `gd` on a device tree `compatible` string | Open the kernel driver that matches it |
 | `gf` / `Space s b` | Follow an include or class / find BitBake appends |
-| `:YoctoIndex` | Index the current recipe or kernel, then restart its clangd |
+| `:YoctoIndex` / `:YoctoIndex!` | Index the current recipe or kernel, then restart its clangd / choose a kernel checkout's build again |
 | `Space u f` | Toggle format on save (off initially) |
 | `Space u a` / `Alt-;` / `Alt-l` | Cycle Copilot mode / request or cycle a suggestion / accept |
 | `y` / `Ctrl-h/j/k/l` | Yank to your local terminal clipboard over SSH / move across splits and panes |
@@ -354,6 +354,13 @@ most recently configured work directory. `resolve` reports staleness for the
 open file's recipe; its `index_command` also refreshes any other stale recipes.
 Kernel commands are generated separately; if several kernel builds are found,
 pass the desired kernel object directory with `--kernel`.
+
+A kernel checkout outside a build has no compile settings of its own. Add
+`--source CHECKOUT` to `--kernel` to index it with the settings of a build of
+the same kernel (`VERSION.PATCHLEVEL`). In Neovim, `:YoctoIndex` does this for a
+checkout in a directory above which `build/MACHINE` exists, and asks when several
+builds fit; `:YoctoIndex!` asks again. Nothing is written to the checkout. A
+checkout with its own `compile_commands.json` is left alone.
 
 `yocto-clangd sources BUILD` publishes a directory with one link per recipe to
 its patched source, leaving out build output, and prints its path. The

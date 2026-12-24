@@ -274,6 +274,79 @@ def kernel_layout(build, work=None, trees=None):
     return sorted(objects)
 
 
+def kernel_version(root):
+    """Return (6, 1, 51) from a kernel tree's Makefile, or None."""
+    try:
+        with (root / "Makefile").open(encoding="utf-8", errors="replace") as makefile:
+            head = makefile.read(2000)
+    except OSError:
+        return None
+    found = [re.search(rf"^{name} = (\d+)$", head, re.M) for name in ("VERSION", "PATCHLEVEL", "SUBLEVEL")]
+    return tuple(int(match[1]) for match in found) if all(found) else None
+
+
+def dotted(version):
+    return ".".join(map(str, version))
+
+
+def kernel_checkout(path):
+    """Find the kernel tree that contains path, for trees that are not part of a build."""
+    for parent in (path, *path.parents):
+        if (parent / "Kbuild").is_file() and (parent / "drivers").is_dir() and kernel_version(parent):
+            return parent
+    return None
+
+
+def workspace_builds(path):
+    """List the builds of the nearest workspace, a directory above path with build/<machine>/conf."""
+    for parent in path.parents:
+        builds = [p.resolve() for p in children(parent / "build") if is_build(p)]
+        if builds:
+            return builds
+    return []
+
+
+def kernel_choices(checkout):
+    """Return (whether there are builds, the kernel builds whose settings suit checkout)."""
+    builds = workspace_builds(checkout)
+    version = kernel_version(checkout)
+    layouts = [(build, layout) for build in builds for layout in kernel_layout(build)]
+    # Stable updates keep the same configuration and headers, so compare only the first two numbers.
+    layouts = [(build, layout) for build, layout in layouts
+               if (kernel_version(layout[3]) or ())[:2] == version[:2]]
+    try:
+        remotes = (checkout / ".git/config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        remotes = ""
+    # A build that uses this very tree, or that it was cloned from, is certainly the right one.
+    related = [(build, layout) for build, layout in layouts
+               if layout[3].resolve() == checkout or re.search(rf"= {re.escape(str(layout[3]))}/?$", remotes, re.M)]
+    choices = [{"build": str(build), "object": str(layout[2]), "recipe": layout[0],
+                "kernel": dotted(kernel_version(layout[3]))} for build, layout in related or layouts]
+    return bool(builds), sorted(choices, key=lambda c: (c["kernel"] != dotted(version), c["object"]))
+
+
+def use_checkout(entries, root, checkout):
+    """Point a kernel build's commands at another checkout of the same kernel."""
+    trees = {str(root), str(root.resolve())}
+    inside = re.compile("(" + "|".join(map(re.escape, sorted(trees, key=len, reverse=True))) + r")(?=/|$)")
+    mapped, absent = [], 0
+    for entry in entries:
+        file = Path(entry["file"])
+        if under(file, root.resolve()):
+            file = checkout / file.relative_to(root.resolve())
+            if not file.is_file():
+                absent += 1
+                continue
+        # The compiler is not part of the tree, so leave it alone.
+        arguments = [entry["arguments"][0],
+                     *(inside.sub(lambda _: str(checkout), arg) for arg in entry["arguments"][1:])]
+        mapped.append(dict(entry, file=str(file), arguments=arguments))
+    if absent:
+        warn(f"{absent} files that the build compiled are not in {checkout}")
+    return mapped
+
+
 def metadata(path):
     try:
         s = path.stat()
@@ -695,7 +768,7 @@ def kernel_entry_roots(layout):
             str(layout[3].with_name("kernel-build-artifacts"))]
 
 
-def collect_kernel(build, layout, destination, drivers, digests):
+def collect_kernel(build, layout, destination, drivers, digests, source=None):
     recipe, workdir, obj, root = layout
     generator = root / "scripts/clang-tools/gen_compile_commands.py"
     if not under(generator.resolve(), root.resolve()):
@@ -724,7 +797,10 @@ def collect_kernel(build, layout, destination, drivers, digests):
     collect_entries(build, workdir, decode_database(raw.read_bytes(), generator),
                     generator, drivers, digests, summary)
     raw.unlink()
-    inputs = {"object": str(obj), "root": str(root), "config": config,
+    if source:
+        summary["entries"] = use_checkout(summary["entries"], root, source)
+    inputs = {"object": str(obj), "root": str(root), "source": str(source) if source else None,
+              "config": config,
               "generator": script, "commands": cmd_inputs,
               "roots": kernel_entry_roots(layout), "headers": headers}
     return recipe, summary, inputs
@@ -913,7 +989,7 @@ def retained_recipes(cache, scope, replaced):
     return recipes, manifest, directory
 
 
-def write_scope(cache, scope, build, names, work, layout=None):
+def write_scope(cache, scope, build, names, work, layout=None, source=None):
     recipes, previous, previous_dir = retained_recipes(cache, scope, names)
     if layout:
         recipes = {}
@@ -923,7 +999,7 @@ def write_scope(cache, scope, build, names, work, layout=None):
     with generation(cache, scope) as (destination, publish):
         kernel = None
         if layout:
-            name, summary, kernel = collect_kernel(build, layout, destination, drivers, digests)
+            name, summary, kernel = collect_kernel(build, layout, destination, drivers, digests, source)
             recipes[name] = summary
             if kernel_state(build, {"kernel": kernel, "recipes": recipes}):
                 raise Problem("kernel inputs changed during indexing; retry when the build is idle")
@@ -1141,9 +1217,18 @@ def index(args):
     for name in args.recipe:
         if not target(name):
             raise Problem(f"not a target recipe name: {name}")
-    cache = build_cache(build)
-    if build_for(cache.resolve()) or under(cache.resolve(), build):
-        raise Problem("cache must be outside the build directory; set XDG_CACHE_HOME")
+    source = None
+    if args.source:
+        if not args.kernel or args.recipe or args.all:
+            raise Problem("--source needs --kernel, without --recipe or --all")
+        source = kernel_checkout(absolute(args.source).resolve())
+        if not source:
+            raise Problem(f"not a kernel checkout: {args.source}")
+        if file_build(source)[0]:
+            raise Problem(f"{source} already belongs to a build; leave out --source")
+    cache = build_cache(source or build)
+    if build_for(cache.resolve()) or under(cache.resolve(), build) or source and under(cache.resolve(), source):
+        raise Problem("cache must be outside the build directory and checkout; set XDG_CACHE_HOME")
     result = {"version": VERSION, "build": str(build), "scopes": {}, "recipes": {}}
     layouts = kernel_layout(build, work)
     kernel_names = {recipe for recipe, _, _, _ in layouts}
@@ -1157,6 +1242,9 @@ def index(args):
             raise Problem("multiple kernel builds found; pass one object directory as BUILD: "
                           + ", ".join(str(item[2]) for item in layouts))
         layout = (matching or layouts)[0]
+        if source and (kernel_version(layout[3]) or ())[:2] != kernel_version(source)[:2]:
+            raise Problem(f"the build has Linux {dotted(kernel_version(layout[3]) or ('unknown',))}, "
+                          f"but {source} is {dotted(kernel_version(source))}; its settings would not fit")
     if set(args.recipe) & kernel_names:
         raise Problem("use --kernel to index the kernel separately")
 
@@ -1185,7 +1273,7 @@ def index(args):
                 if args.refresh_stale and name not in args.recipe and name in failures:
                     warn(f"{name}: dropped from the index ({failures[name]})")
         if layout:
-            scope, _ = write_scope(cache, "kernel", build, [layout[0]], work, layout)
+            scope, _ = write_scope(cache, "kernel", build, [layout[0]], work, layout, source)
             result["scopes"]["kernel"] = scope
     render(result, args)
     explicit_failure = any(result["recipes"][name]["state"] != "indexed" for name in args.recipe)
@@ -1295,21 +1383,66 @@ def live_kernel_root(build, path, scope, root):
 def resolve(args):
     result = dict(version=VERSION, build=None, scope=None, recipe=None, recipe_root=None,
                   kernel_root=None, protected=False, state="none", reason=None,
-                  database_dir=None, query_drivers=[], index_command=None)
+                  database_dir=None, query_drivers=[], index_command=None,
+                  source=None, choices=[])
     try:
         resolve_file(args, result)
     except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
         # Inaccessible and cyclic filesystem paths should not break editor startup.
-        result["state"] = "missing" if result["build"] else "none"
+        result["state"] = "missing" if result["build"] or result["source"] else "none"
         result["reason"] = f"Cannot resolve path: {error}"
     print(json.dumps(result, ensure_ascii=True))
     return 0
+
+
+def resolve_checkout(checkout, choose, result):
+    """Describe a kernel checkout outside any build, which borrows the settings of one."""
+    result.update(source=str(checkout), kernel_root=str(checkout))
+    directory, manifest = current(build_cache(checkout), "kernel")
+    kernel = manifest["kernel"] if manifest and manifest["files"] else None
+    reason = None
+    if kernel and kernel.get("source") == str(checkout) and Path(kernel["object"]).is_dir() and not choose:
+        if (kernel_version(Path(kernel["root"])) or ())[:2] == kernel_version(checkout)[:2]:
+            name, summary = next(iter(manifest["recipes"].items()))
+            trusted = {}
+            safe, _ = check_drivers(summary, trusted)
+            reason = kernel_state(Path(manifest["build"]), manifest, trusted)
+            result.update(build=manifest["build"], scope="kernel", recipe=name, recipe_root=str(checkout),
+                          state="stale" if reason else "ok", reason=reason,
+                          database_dir=str(directory), query_drivers=sorted(safe),
+                          index_command=["yocto-clangd", "index", kernel["object"], "--kernel",
+                                         "--source", str(checkout)])
+            return
+        reason = "This checkout moved to another kernel version since it was indexed."
+    elif not kernel and any((checkout / name).is_file() for name in (DATABASE, "build/" + DATABASE)):
+        # The checkout has its own compile commands, so clangd needs no help.
+        return
+    has_builds, choices = kernel_choices(checkout)
+    if not has_builds:
+        result["reason"] = ("No Yocto build next to this kernel checkout. To use one from elsewhere, run: "
+                            f"yocto-clangd index BUILD --kernel --source {shlex.quote(str(checkout))}")
+        return
+    result.update(scope="kernel", recipe_root=str(checkout), state="missing")
+    if not choices:
+        result["reason"] = (f"No build next to this checkout has compiled Linux "
+                            f"{dotted(kernel_version(checkout)[:2])}, so there are no settings to use.")
+        return
+    result["reason"] = reason or "This kernel checkout has not been indexed."
+    if len(choices) == 1:
+        result.update(build=choices[0]["build"], recipe=choices[0]["recipe"])
+        result["index_command"] = ["yocto-clangd", "index", choices[0]["object"], "--kernel",
+                                   "--source", str(checkout)]
+    else:
+        result["choices"] = choices
 
 
 def resolve_file(args, result):
     path = absolute(args.file)
     build, path, real = file_build(path)
     if build is None:
+        checkout = kernel_checkout(real)
+        if checkout:
+            resolve_checkout(checkout, args.choices, result)
         return
     scope, name, root, protected, in_checkout = classify(build, path, real)
     result["protected"] = protected
@@ -1393,6 +1526,8 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     resolver = commands.add_parser("resolve", help="describe the cache and source roots for FILE")
     resolver.add_argument("file", metavar="FILE")
+    resolver.add_argument("--choices", action="store_true",
+                          help="for a kernel checkout, list the builds it could use again")
     indexer = commands.add_parser("index", help="publish a cache from existing Yocto outputs")
     indexer.add_argument("build", metavar="BUILD", help="build directory or any path inside it")
     indexer.add_argument("--recipe", action="append", default=[], metavar="NAME",
@@ -1401,6 +1536,8 @@ def main():
     indexer.add_argument("--refresh-stale", action="store_true",
                          help="also refresh cached stale recipes without requiring them to succeed")
     indexer.add_argument("--kernel", action="store_true", help="index the kernel in a separate scope")
+    indexer.add_argument("--source", metavar="CHECKOUT",
+                         help="with --kernel, index this separate checkout of the same kernel instead")
     report = commands.add_parser("status", help="show indexed, stale and unavailable recipes")
     report.add_argument("build", metavar="BUILD", help="build directory or any path inside it")
     browser = commands.add_parser("sources", help="publish links to every recipe's patched source")

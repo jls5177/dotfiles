@@ -34,10 +34,19 @@ local function helper()
 end
 M.helper = helper
 
-function M.resolve(path)
+-- What an index belongs to: a build, or a kernel checkout that borrows a build's settings.
+local function owner(info)
+  return info.source or info.build
+end
+
+function M.resolve(path, choose)
   local cmd = helper()
   if cmd and path ~= "" then
-    local result = vim.system({ cmd, "resolve", "--json", path }, { text = true, timeout = 1000 }):wait()
+    local argv = { cmd, "resolve", "--json", path }
+    if choose then
+      table.insert(argv, 3, "--choices")
+    end
+    local result = vim.system(argv, { text = true, timeout = 1000 }):wait()
     local ok, info = pcall(vim.json.decode, result.stdout or "", { luanil = { object = true } })
     if result.code == 0 and ok and type(info) == "table" and info.version == 1 and type(info.state) == "string" then
       return info
@@ -56,7 +65,7 @@ end
 local function notice(info)
   local command = display_command(info.index_command)
   local subject = info.state == "stale" and info.database_dir or command
-  local key = table.concat({ info.build or "", info.scope or "", info.state, subject or "" }, "\n")
+  local key = table.concat({ owner(info) or "", info.scope or "", info.state, subject or "" }, "\n")
   if notified[key] then
     return
   end
@@ -64,6 +73,8 @@ local function notice(info)
   local status = "Yocto clangd: " .. info.state .. (info.reason and " — " .. info.reason or "")
   if command ~= "" then
     status = status .. "\nRun :YoctoIndex or " .. command
+  elseif #(info.choices or {}) > 0 then
+    status = status .. "\nRun :YoctoIndex to choose a build."
   end
   vim.notify(status, vim.log.levels.WARN)
 end
@@ -172,7 +183,7 @@ function M.attach(buf, resolved)
   local migrate = {}
   if info.database_dir then
     for _, client in ipairs(vim.lsp.get_clients({ name = "clangd", _uninitialized = true })) do
-      if client.config._yocto_build == info.build and client.config._yocto_scope == info.scope
+      if client.config._yocto_build == owner(info) and client.config._yocto_scope == info.scope
         and client.config._yocto_database ~= info.database_dir
       then
         for _, attached in ipairs(vim.tbl_keys(client.attached_buffers)) do
@@ -186,9 +197,9 @@ function M.attach(buf, resolved)
 
   local config = vim.deepcopy(clangd)
   config.cmd = command(config, info, binary)
-  config.root_dir = info.build or vim.fs.root(buf, config.root_markers)
+  config.root_dir = info.database_dir and owner(info) or vim.fs.root(buf, config.root_markers)
   config._yocto_database = info.database_dir
-  config._yocto_build = info.build
+  config._yocto_build = info.database_dir and owner(info)
   config._yocto_scope = info.scope
   local function reusable(client, candidate)
     if client.name ~= candidate.name or client:is_stopped() then
@@ -282,17 +293,36 @@ function M.setup(server, opts)
   return true
 end
 
-function M.index(buf)
+function M.index(buf, choose)
   if vim.bo[buf].filetype == "dts" then
     vim.notify("Device trees don't need an index. Use gf on an include, or search with Space s w and Space s k.")
     return
   end
-  local info = M.resolve(vim.api.nvim_buf_get_name(buf))
-  if not info.build or not info.index_command or #info.index_command == 0 then
-    vim.notify("Only C and C++ source inside a Yocto build can be indexed", vim.log.levels.WARN)
+  local info = M.resolve(vim.api.nvim_buf_get_name(buf), choose)
+  if #(info.choices or {}) > 0 then
+    vim.ui.select(info.choices, {
+      prompt = "Build to take the kernel settings from",
+      format_item = function(choice)
+        return vim.fs.basename(choice.build) .. "  (Linux " .. choice.kernel .. ", " .. choice.recipe .. ")"
+      end,
+    }, function(choice)
+      if choice then
+        info.build = choice.build
+        info.index_command = { "yocto-clangd", "index", choice.object, "--kernel", "--source", info.source }
+        M.run_index(info)
+      end
+    end)
     return
   end
-  local key = info.build .. "\n" .. info.scope
+  if not info.build or not info.index_command or #info.index_command == 0 then
+    vim.notify(info.reason or "Only C and C++ source inside a Yocto build can be indexed", vim.log.levels.WARN)
+    return
+  end
+  M.run_index(info)
+end
+
+function M.run_index(info)
+  local key = owner(info) .. "\n" .. info.scope
   if indexing[key] then
     vim.notify("Yocto clangd: indexing already running for this build and scope")
     return
@@ -330,7 +360,7 @@ function M.index(buf)
       return
     end
     for _, client in ipairs(vim.lsp.get_clients({ name = "clangd", _uninitialized = true })) do
-      if client.config._yocto_build == info.build and client.config._yocto_scope == info.scope then
+      if client.config._yocto_build == owner(info) and client.config._yocto_scope == info.scope then
         for _, attached in ipairs(vim.tbl_keys(client.attached_buffers)) do
           vim.lsp.buf_detach_client(attached, client.id)
         end
@@ -340,7 +370,7 @@ function M.index(buf)
     for _, candidate in ipairs(vim.api.nvim_list_bufs()) do
       if clangd and vim.api.nvim_buf_is_loaded(candidate) and vim.tbl_contains(clangd.filetypes, vim.bo[candidate].filetype) then
         local resolved = M.resolve(vim.api.nvim_buf_get_name(candidate))
-        if resolved.build == info.build and resolved.scope == info.scope then
+        if owner(resolved) == owner(info) and resolved.scope == info.scope then
           M.attach(candidate, resolved)
         end
       end
@@ -352,9 +382,9 @@ function M.index(buf)
 end
 
 function M.command()
-  vim.api.nvim_create_user_command("YoctoIndex", function()
-    M.index(vim.api.nvim_get_current_buf())
-  end, { desc = "Build the current Yocto index and restart clangd" })
+  vim.api.nvim_create_user_command("YoctoIndex", function(opts)
+    M.index(vim.api.nvim_get_current_buf(), opts.bang)
+  end, { bang = true, desc = "Index the current recipe or kernel (! chooses a kernel checkout's build again)" })
 end
 
 return M

@@ -68,6 +68,14 @@ def main():
             for name, pin in sorted(new.items())
         ) + "\n}\n"
         copy.write_text(formatted)
+        # Reopen the existing profile with the prior installed revisions, not
+        # merely the already-updated checkouts from Lazy's update command.
+        plugins = Path(env["XDG_DATA_HOME"]) / "nvim/lazy"
+        for name, pin in initial.items():
+            if new.get(name) != pin and (plugins / name / ".git").is_dir():
+                subprocess.run(["git", "-C", str(plugins / name), "checkout", "--detach", pin["commit"]],
+                               env=env, check=True, capture_output=True)
+        runtime.write_text(SEED.read_text())
         headless(nvim, env, """lua local ok, err = pcall(function()
           assert(not vim.g.autoformat and not vim.o.autowrite, "automatic edits are enabled")
           assert(vim.wait(10000, function() return vim.fn.exists(":YoctoIndex") == 2 end),
@@ -77,6 +85,10 @@ def main():
           assert(not vim.tbl_contains(require("blink.cmp.config").sources.default, "copilot"),
             "Copilot is a completion source")
           assert(not package.loaded["copilot"], "Copilot ran during startup")
+          local state = require("editor.state")
+          local seed = state.read(vim.fn.stdpath("config") .. "/lazy-lock.json")
+          assert(state.read(state.dir .. "/lazy-seed.sha256") == vim.fn.sha256(seed),
+            "seed reconciliation fell back to the previous profile")
           vim.cmd.checkhealth({ args = {"lazy", "lazyvim"} })
           assert(vim.wait(10000, function() return vim.bo.filetype == "checkhealth" end),
             "checkhealth did not finish")
@@ -88,6 +100,14 @@ def main():
                        cwd=ROOT, env={**env, "NVIM_BIN": nvim}, check=True)
         subprocess.run([sys.executable, str(ROOT / "tests/test_sourcegraph.py")],
                        cwd=ROOT, env={**env, "NVIM_BIN": nvim}, check=True)
+        fixture = Path(env["HOME"])
+        (fixture / "meta").mkdir()
+        (fixture / "kernel").mkdir()
+        (fixture / "meta/fixture.bb").write_text("require fixture.inc\n")
+        for name in ("fixture.inc", "fixture.bbappend"):
+            (fixture / "meta" / name).touch()
+        headless(nvim, env, "lua dofile(" + json.dumps(str(ROOT / "tests/editor_keypress.lua")) + "); "
+                 "assert(vim.wait(30000, function() return vim.uv.fs_stat('keypress-result.txt') end))")
         if formatted != SEED.read_text():
             candidate = stage / "readonly_lazy-lock.json"
             candidate.write_text(formatted)

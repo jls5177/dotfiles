@@ -280,11 +280,14 @@ Debian/Ubuntu, or `pacman -S clang` on Arch. Without `clangd`, text search
 still works.
 `make nvim-update` tests plugin updates in isolation before writing the seed
 lock for review. Neovim keeps its writable copy outside the deployed config.
+If a new seed is unavailable offline, Neovim keeps the previous working
+plugins and retries the update on a later launch.
 
 | Key | Action |
 | --- | --- |
 | `Space e` / `Space f f` | Toggle the file tree / find workspace files |
 | `Space s w` / `s r` / `s k` | Search workspace / recipe / kernel (all start with `Space`) |
+| `Space s J` | Search and replace across files |
 | `gd` / `gr` / `Space c r` | Definition / references / rename |
 | `gf` / `Space s b` | Follow an include or class / find BitBake appends |
 | `:YoctoIndex` | Index the current recipe or kernel, then restart its clangd |
@@ -294,7 +297,8 @@ lock for review. Neovim keeps its writable copy outside the deployed config.
 | `Ctrl-b` then `\|`, `-`, or `Ctrl-l` | Split side by side, split top and bottom, or clear the shell |
 
 Copilot starts in manual mode; use `:Copilot auth` only when you want to sign
-in. Yocto `tmp/work` and `tmp/work-shared` buffers are read-only and reject
+in. Inline suggestions are limited to projects. Yocto `tmp/work` and
+`tmp/work-shared` buffers are read-only and reject
 workspace edits. Use a `devtool` checkout to edit. If needed, set
 `vim.g.yocto_clangd_jobs` (default `4`) or `vim.g.yocto_clangd_nice` (default
 `10`) in Neovim before opening source files.

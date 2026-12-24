@@ -1,6 +1,33 @@
 local copilot = require("editor.copilot")
 
 return {
+  {
+    "ibhagwan/fzf-lua",
+    keys = {
+      { "<leader>ff", false },
+      { "<leader>sw", false, mode = { "n", "x" } },
+      { "<leader>sk", false },
+      { "<leader>sb", false },
+    },
+  },
+  {
+    "MagicDuck/grug-far.nvim",
+    keys = function(_, keys)
+      for _, key in ipairs(keys) do
+        if key[1] == "<leader>sr" then
+          key[1] = "<leader>sJ"
+        end
+      end
+      return keys
+    end,
+  },
+  { "folke/snacks.nvim", keys = { { "<leader>e", false } } },
+  {
+    "nvim-treesitter/nvim-treesitter",
+    opts = function(_, opts)
+      opts.install_dir = require("editor.lock").parser_dir(vim.fn.stdpath("data") .. "/lazy", true)
+    end,
+  },
   { "mason-org/mason.nvim", enabled = false },
   { "mason-org/mason-lspconfig.nvim", enabled = false },
   { "iamcco/markdown-preview.nvim", enabled = false },

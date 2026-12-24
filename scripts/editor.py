@@ -159,7 +159,23 @@ def apply(home, state, dry_run):
     recorded = json.loads(output([*base, "state", "get-bucket", "--bucket=entryState"])) if exists(db) else {}
     rows = list(payload())
     known = {home / target for target, _, _ in rows}
-    conflicts, changes = set(), []
+    conflicts, changes, retired = set(), [], []
+    for name, previous in recorded.items():
+        path = Path(name)
+        if not path.is_relative_to(home) or path in known or previous.get("type") != "file":
+            continue
+        target = path.relative_to(home)
+        if ".." in target.parts or not (target == Path("scripts/yocto-clangd")
+                or any(root in target.parents for root in (Path(".config/nvim"), Path(".config/tmux")))):
+            continue
+        parent = unsafe_parent(home, path)
+        if parent:
+            conflicts.add(parent)
+        elif exists(path):
+            if signature(path) == previous:
+                retired.append(target)
+            else:
+                conflicts.add(target)
     for target, data, mode in rows:
         path = home / target
         parent = unsafe_parent(home, path)
@@ -168,45 +184,62 @@ def apply(home, state, dry_run):
             continue
         previous = recorded.get(str(path))
         current = signature(path) if exists(path) else None
-        if (exists(path) or previous) and (not previous or not current or current != previous):
+        if exists(path) and (not previous or not current or current != previous):
             conflicts.add(target)
             continue
         desired = {"type": "file", "mode": mode, "contentsSHA256": hashlib.sha256(data).hexdigest()}
         if desired != current:
-            changes.append((target, data, mode))
+            action = "update" if current else "recreate" if previous else "create"
+            changes.append((target, data, mode, action))
 
     for subtree in (home / ".config/nvim", home / ".config/tmux"):
         if not subtree.is_symlink() and not unsafe_parent(home, subtree) and subtree.is_dir():
             for path in subtree.rglob("*"):
-                if (path.is_symlink() or not path.is_dir()) and path not in known:
+                if (path.is_symlink() or not path.is_dir()) and path not in known and path.relative_to(home) not in retired:
                     conflicts.add(path.relative_to(home))
     if conflicts:
         print("Editor install stopped; move or resolve these existing files first:", file=sys.stderr)
         for path in sorted(conflicts):
             print(f"  {path}", file=sys.stderr)
         raise SystemExit(1)
-    if not changes:
+    if not changes and not retired:
         print("Editor profile is up to date.")
         return
     if dry_run:
-        for target, _, _ in changes:
-            print(f"{'update' if exists(home / target) else 'create'} {target}")
+        for target, _, _, action in changes:
+            print(f"{action} {target}")
+        for target in retired:
+            print(f"remove {target}")
         return
 
     if not exists(config):
         config.write_bytes(CONFIG)
-    profile = ["--include=dirs,files", "--exclude=encrypted,externals,scripts", "--recursive=false"]
+    profile = ["--include=files,remove", "--exclude=encrypted,externals,scripts", "--recursive=false"]
     with tempfile.TemporaryDirectory(prefix="source-", dir=state) as source:
         source = Path(source)
-        for target, data, mode in changes:
+        for target, data, mode, action in changes:
+            (home / target).parent.mkdir(mode=0o755, parents=True, exist_ok=True)
             parts = ["dot_" + part[1:] if part.startswith(".") else part for part in target.parts]
             prefix = {0o444: "readonly_", 0o755: "executable_"}.get(mode, "")
             path = source.joinpath(*parts[:-1], prefix + parts[-1])
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        subprocess.run([*base, "--source", str(source), "apply", *profile, "--parent-dirs", "--",
-                        *(str(home / target) for target, _, _ in changes)], check=True)
-    print(f"Editor profile installed ({len(changes)} files).")
+            if action == "recreate":
+                if exists(home / target):
+                    raise ValueError("target reappeared during apply: " + str(target))
+                subprocess.run([*base, "state", "delete", "--bucket=entryState", "--key", str(home / target)],
+                               check=True)
+                print(f"recreate {target}", flush=True)
+        for target in retired:
+            parts = ["dot_" + part[1:] if part.startswith(".") else part for part in target.parts]
+            path = source.joinpath(*parts[:-1], "remove_" + parts[-1])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            print(f"remove {target}", flush=True)
+        subprocess.run([*base, "--source", str(source), "apply", *profile, "--",
+                        *(str(home / target) for target, *_ in changes), *(str(home / target) for target in retired)],
+                       check=True)
+    print(f"Editor profile installed ({len(changes)} files written, {len(retired)} removed).")
 
 
 def main():

@@ -295,16 +295,25 @@ local function fetch(config, row, buf, opened)
   end)
 end
 
+local function buffer(label)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_get_name(buf) == label then
+      return buf
+    end
+  end
+  local buf = vim.api.nvim_create_buf(false, true)
+  prepare_buffer(buf)
+  vim.api.nvim_buf_set_name(buf, label)
+  return buf
+end
+
 function M.open(config, row)
   if not row.path then
     return M.web(config, row)
   end
-  local label = uri(row)
-  local buf = vim.fn.bufnr(label)
-  if buf == -1 then
-    buf = vim.api.nvim_create_buf(false, true)
-    prepare_buffer(buf)
-    vim.api.nvim_buf_set_name(buf, label)
+  local buf = buffer(uri(row))
+  if not vim.api.nvim_buf_is_loaded(buf) then
+    vim.fn.bufload(buf)
   end
   if vim.b[buf].sourcegraph_loaded then
     vim.api.nvim_set_current_buf(buf)
@@ -435,9 +444,7 @@ local function pick(config, results, root, context)
           if row and row.path then
             local label = uri(row)
             locations[label] = { url = server.url, row = row }
-            local buf = vim.fn.bufnr(label, true)
-            prepare_buffer(buf)
-            entries[#entries + 1] = { bufnr = buf, lnum = row.line, text = row.text }
+            entries[#entries + 1] = { bufnr = buffer(label), lnum = row.line, text = row.text }
           end
         end
         if #entries == 0 then

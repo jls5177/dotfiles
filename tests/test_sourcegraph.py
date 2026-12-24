@@ -193,7 +193,12 @@ class SourcegraphTests(test_nvim.Profile):
           assert(picker.opts.prompt:find("version-two", 1, true))
           assert(picker.lines[1]:find("@aaaaaaaaaa src/main.c:2", 1, true))
           assert(not table.concat(picker.lines):find("\\27", 1, true))
+          local prefix = "sourcegraph://git.example.com/demo/code@" .. string.rep("a", 40) .. "/src/"
+          local other = vim.api.nvim_create_buf(false, true)
+          vim.api.nvim_buf_set_name(other, prefix .. "main.cpp")
+          vim.b[other].sourcegraph_loaded = true
           picker.opts.actions["ctrl-q"]({ picker.lines[1] })
+          assert(vim.fn.getqflist()[1].bufnr ~= other, "quickfix reused a partial buffer name")
           vim.cmd.cc()
           assert(vim.wait(3000, function() return vim.b.sourcegraph_loaded end))
           local buf = vim.api.nvim_get_current_buf()
@@ -219,6 +224,9 @@ class SourcegraphTests(test_nvim.Profile):
           assert(vim.wait(3000, function() return vim.api.nvim_buf_get_name(0):match("/nested/src/main%.c$") end))
           same(vim.api.nvim_buf_get_lines(0, 0, 1, false), { "local version" })
           assert(notices[#notices]:find("may differ", 1, true))
+          vim.api.nvim_buf_delete(buf, { force = true })
+          picker.opts.actions["enter"]({ picker.lines[1] })
+          assert(vim.wait(3000, function() return vim.api.nvim_buf_get_name(0) == prefix .. "main.c" end))
         """)
 
 

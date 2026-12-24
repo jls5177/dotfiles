@@ -921,6 +921,7 @@ def write_scope(cache, scope, build, names, work, layout=None):
                         "recipes": recipes, "failures": remembered_failures,
                         "kernel": kernel, "files": count})
             publish()
+            result["database_dir"] = str(destination)
         return result, failures
 
 
@@ -942,6 +943,8 @@ def index(args):
                       + (", ".join(candidates) or "none"))
     if args.all and args.recipe:
         raise Problem("use --all or --recipe, not both")
+    if args.refresh_stale and (not args.recipe or args.kernel):
+        raise Problem("--refresh-stale requires a userspace --recipe")
     for name in args.recipe:
         if not target(name):
             raise Problem(f"not a target recipe name: {name}")
@@ -972,11 +975,22 @@ def index(args):
                 if old:
                     names.update(old["recipes"])
                 names -= kernel_names
+            elif args.refresh_stale:
+                _, old = current(cache, "userspace")
+                if old:
+                    trusted, digests = {}, {}
+                    for name, summary in old["recipes"].items():
+                        if name not in names and recipe_state(
+                                build, name, summary, work.get(name, []),
+                                check_drivers(summary, trusted, digests)[1]):
+                            names.add(name)
             scope, failures = write_scope(cache, "userspace", build, sorted(names), work)
             result["scopes"]["userspace"] = scope
             for name in sorted(names):
                 state = "not-indexable" if name in failures else "indexed"
                 result["recipes"][name] = {"state": state, "reason": failures.get(name)}
+                if args.refresh_stale and name not in args.recipe and name in failures:
+                    warn(f"{name}: dropped from the index ({failures[name]})")
         if layout:
             scope, _ = write_scope(cache, "kernel", build, [layout[0]], work, layout)
             result["scopes"]["kernel"] = scope
@@ -1158,9 +1172,8 @@ def resolve_file(args, result):
         reasons = {recipe: recipe_state(build, recipe, summary, work.get(recipe, []),
                                         changed_drivers[recipe])
                    for recipe, summary in recipes.items()}
-        for recipe in sorted(reasons):
-            if recipe != name and reasons[recipe]:
-                result["index_command"].extend(("--recipe", recipe))
+        if any(reason for recipe, reason in reasons.items() if recipe != name):
+            result["index_command"].append("--refresh-stale")
         if name not in recipes:
             result.update(state="unindexed", reason=f"{name} is not included in the cached database.")
             return
@@ -1192,6 +1205,8 @@ def main():
     indexer.add_argument("--recipe", action="append", default=[], metavar="NAME",
                          help="index this target recipe (repeatable)")
     indexer.add_argument("--all", action="store_true", help="index all target userspace recipes")
+    indexer.add_argument("--refresh-stale", action="store_true",
+                         help="also refresh cached stale recipes without requiring them to succeed")
     indexer.add_argument("--kernel", action="store_true", help="index the kernel in a separate scope")
     report = commands.add_parser("status", help="show indexed, stale and unavailable recipes")
     report.add_argument("build", metavar="BUILD", help="build directory or any path inside it")

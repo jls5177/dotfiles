@@ -295,14 +295,33 @@ function M.index(buf)
   local args = vim.deepcopy(info.index_command)
   args[1] = helper()
   if not args[1] then
-    return
+    return vim.notify("Yocto index failed: yocto-clangd is no longer available", vim.log.levels.ERROR)
   end
+  args[#args + 1] = "--json"
   indexing[key] = true
   vim.notify("Yocto clangd: running " .. display_command(info.index_command))
   vim.system(args, { text = true }, vim.schedule_wrap(function(result)
     indexing[key] = nil
+    local ok, report = pcall(vim.json.decode, result.stdout or "", { luanil = { object = true } })
+    local published = ok and type(report) == "table"
+      and vim.tbl_get(report, "scopes", info.scope, "database_dir")
+    local details = vim.trim(result.stderr or "")
     if result.code ~= 0 then
-      vim.notify("Yocto index failed: " .. vim.trim(result.stderr or ""), vim.log.levels.ERROR)
+      if details == "" then
+        local reasons = {}
+        for name, recipe in pairs(ok and type(report) == "table" and report.recipes or {}) do
+          if recipe.reason then
+            reasons[#reasons + 1] = name .. ": " .. recipe.reason
+          end
+        end
+        table.sort(reasons)
+        details = #reasons > 0 and table.concat(reasons, "\n") or ("exit status " .. result.code)
+      end
+      vim.notify("Yocto index failed: " .. details, vim.log.levels.ERROR)
+    elseif details ~= "" then
+      vim.notify(details, vim.log.levels.WARN)
+    end
+    if result.code ~= 0 and not published then
       return
     end
     for _, client in ipairs(vim.lsp.get_clients({ name = "clangd", _uninitialized = true })) do
@@ -321,7 +340,9 @@ function M.index(buf)
         end
       end
     end
-    vim.notify("Yocto clangd: index finished")
+    if result.code == 0 then
+      vim.notify("Yocto clangd: index finished")
+    end
   end))
 end
 

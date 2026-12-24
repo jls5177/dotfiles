@@ -263,7 +263,21 @@ class YoctoClangdTests(unittest.TestCase):
         clean, stale = self.resolve(file), self.resolve(other)
         self.assertEqual(clean["state"], "ok")
         self.assertEqual(stale["state"], "stale")
-        self.assertEqual(clean["index_command"][3:], ["--recipe", "bmcweb", "--recipe", "phosphor-logging"])
+        self.assertEqual(clean["index_command"][3:], ["--recipe", "bmcweb", "--refresh-stale"])
+
+    def test_automatic_refresh_drops_a_vanished_recipe_without_failing_requested_recipe(self):
+        _, source, _, _, _ = self.make_recipe()
+        vanished, _, _, _, _ = self.make_recipe("phosphor-logging")
+        self.index("bmcweb", "phosphor-logging")
+        previous = self.resolve(source)["database_dir"]
+        shutil.rmtree(vanished)
+        argv = self.resolve(source)["index_command"]
+        result = self.run_tool(*argv[1:], "--json")
+        published = json.loads(result.stdout)["scopes"]["userspace"]["database_dir"]
+        self.assertNotEqual(published, previous)
+        self.assertIn("phosphor-logging: dropped", result.stderr)
+        self.assertEqual(self.resolve(source)["database_dir"], published)
+        self.index("phosphor-logging", exit=1)
 
     def test_strips_wrappers_without_querying_them(self):
         _, source, db, cc, entries = self.make_recipe()

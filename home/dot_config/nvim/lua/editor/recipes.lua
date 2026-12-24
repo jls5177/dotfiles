@@ -142,8 +142,12 @@ local function drivers(kernel, strings, dirs, done)
   end))
 end
 
+local request = 0
+
 -- Jump from a compatible string to the driver that matches it.
 function M.driver()
+  request = request + 1
+  local current = request
   local strings = compatible_strings()
   if #strings == 0 then
     vim.cmd.normal({ args = { "gd" }, bang = true })
@@ -168,7 +172,7 @@ function M.driver()
         return
       end
       drivers(kernel, strings, places[place], function(found)
-        if vim.api.nvim_get_current_win() ~= win or vim.api.nvim_get_current_buf() ~= buf then
+        if current ~= request or vim.api.nvim_get_current_win() ~= win or vim.api.nvim_get_current_buf() ~= buf then
           return
         end
         for _, text in ipairs(strings) do

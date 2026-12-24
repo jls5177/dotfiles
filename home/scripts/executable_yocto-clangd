@@ -209,6 +209,8 @@ def unpacked_source(workdir):
         [p for p in names if p.name in ("git", "source")],
         [p for p in other if p.name == recipe or p.name.startswith(recipe + "-")],
         [p for p in unpacked if p.name == "git" or p.name.startswith(recipe)],
+        [p for p in other if re.search(r"\d", p.name)],
+        [p for p in unpacked if re.search(r"\d", p.name)],
     ):
         if found:
             return found[0]
@@ -218,7 +220,7 @@ def unpacked_source(workdir):
     if has_loose_code(workdir):
         return None
     for found in (
-        [p for p in other if re.search(r"\d", p.name) or p.name in ("src", "work")],
+        [p for p in other if p.name in ("src", "work")],
         unpacked if len(unpacked) == 1 else [],
         other if len(other) == 1 else [],
         [p for p in names if p.name == "sources"],
@@ -996,10 +998,16 @@ def loose_source(path):
         return data.read(4) != b"\x7fELF"
 
 
+def builds_kernel(workdir):
+    """Tell kernels from recipes such as linux-firmware: only kernels link the shared source tree."""
+    return ((workdir / "build/.config").is_file() or any(workdir.glob("linux-*-build"))
+            or any(workdir.glob("temp/*do_symlink_kernsrc*")))
+
+
 def recipe_source(build, recipe, workdirs, common, shared):
     checkout = checkout_input(build, recipe)
     for workdir in sorted(selected_workdirs(build, recipe, workdirs, checkout), key=lambda w: -common[w.parent.parent]):
-        if recipe.startswith("linux-"):
+        if recipe.startswith("linux-") and builds_kernel(workdir):
             machine = shared_kernel(build, workdir, shared)
             if machine and has_entries(machine / "kernel-source"):
                 return machine / "kernel-source"

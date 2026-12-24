@@ -486,7 +486,9 @@ Path(a.o).write_text(json.dumps(entries))
         work = self.build / "tmp/work/board-poky-linux"
         for path in ("mixed/1/main.c", "mixed/1/include/a.h", "unpacked/1/sources-unpack/main.c",
                      "unpacked/1/sources-unpack/include/a.h", "good/1/git/a.c", "good/1/image/x",
-                     "linux-acme/6/linux-board-build/Makefile"):
+                     "linux-acme/6/linux-board-build/Makefile", "linux-firmware/1/git/WHENCE",
+                     "helper/1/upstream-1/main.c", "helper/1/sources-unpack/helper.sh",
+                     "tree/1/CMakeLists.txt", "tree/1/src/main.c"):
             write(work / path)
         kernel = write(self.build / "tmp/work-shared/board/kernel-source/Kbuild").parent
         blocked = work / "good/1/image"
@@ -497,6 +499,9 @@ Path(a.o).write_text(json.dumps(entries))
         self.assertEqual((farm / "unpacked").resolve(), (work / "unpacked/1/sources-unpack").resolve())
         self.assertEqual((farm / "good").resolve(), (work / "good/1/git").resolve())
         self.assertEqual((farm / "linux-acme").resolve(), kernel.resolve(), "unconfigured kernel")
+        self.assertEqual((farm / "linux-firmware").resolve(), (work / "linux-firmware/1/git").resolve())
+        self.assertEqual((farm / "helper").resolve(), (work / "helper/1/upstream-1").resolve())
+        self.assertEqual({p.name for p in (farm / "tree").iterdir()}, {"CMakeLists.txt", "src"})
 
 
 if __name__ == "__main__":

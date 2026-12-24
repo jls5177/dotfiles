@@ -134,7 +134,6 @@ function M.rebuild_parsers(root)
         end
       end
     end
-    if not next(used) then return end
     for _, lang in ipairs(M.parsers) do used[lang] = true end
     local rtp = vim.o.runtimepath
     vim.opt.rtp:prepend(root .. "/nvim-treesitter")

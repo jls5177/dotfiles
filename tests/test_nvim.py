@@ -645,6 +645,8 @@ class NeovimTests(Profile):
           same(#choices, 2)
           go(7)
           assert(message:find("No driver", 1, true), "the dot was treated as a wildcard")
+          go(1, 18, 0)
+          same(go(4, 18), "drivers/leds/leds.c:1")
           go(9, 18, 300)
           assert(not message and not choices, "another property was looked up")
           require("editor.search").kernel(root .. "/linux/arch/arm/include/asm/io.h", function(kernel)

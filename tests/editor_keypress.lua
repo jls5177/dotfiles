@@ -22,6 +22,9 @@ local function run()
   end
   assert(vim.wait(10000, function() return type(Snacks) == "table" end))
   require("lazy").load({ plugins = vim.tbl_keys(require("lazy.core.config").plugins) })
+  -- Outside a Yocto workspace, the search keys use LazyVim's own pickers.
+  vim.fn.mkdir("build/demo/conf", "p")
+  vim.fn.mkdir("build/demo/tmp", "p")
   vim.cmd.edit("meta/fixture.bb")
   assert(vim.bo.filetype == "bitbake")
   local map = function(lhs, mode)

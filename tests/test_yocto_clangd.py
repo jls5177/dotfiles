@@ -42,9 +42,9 @@ class YoctoClangdTests(unittest.TestCase):
         (root / "tmp").mkdir()
         return root
 
-    def make_recipe(self, name="bmcweb", build=None, tmp="tmp", nested="", src="git"):
+    def make_recipe(self, name="bmcweb", build=None, tmp="tmp", nested="", src="git", version="1.0"):
         build = build or self.build
-        work = build / tmp / "work" / "cortex-a35-poky-linux" / name / "1.0"
+        work = build / tmp / "work" / "cortex-a35-poky-linux" / name / version
         bdir = work / "build" / nested
         cc = executable(work / "recipe-sysroot-native/usr/bin/aarch64-poky-linux/aarch64-poky-linux-g++")
         source = write(work / src / "main source.cpp")
@@ -128,7 +128,7 @@ class YoctoClangdTests(unittest.TestCase):
         self.index("bmcweb")
         initial = self.resolve(source)
         index = Path(initial["database_dir"]) / ".cache/clangd/index"
-        stale_shard = write(index / "main.idx")
+        stale_shard = write(index / (source.name + ".12345678ABCDEF01.idx"))
         entries[0]["arguments"].insert(1, "-DREBUILT")
         write(db, json.dumps(entries))
         self.assertEqual(self.resolve(source)["state"], "stale")
@@ -198,6 +198,87 @@ class YoctoClangdTests(unittest.TestCase):
         self.assertEqual((current / stable.name).stat().st_ino, inode)
         self.assertNotIn(changed.name, {p.name for p in current.iterdir()})
         self.assertEqual(self.resolve(kept)["state"], "ok")
+
+    def test_client_lease_and_startup_grace_keep_old_generations(self):
+        _, source, _, _, _ = self.make_recipe()
+        self.index("bmcweb")
+        first = Path(self.resolve(source)["database_dir"])
+        self.index("bmcweb")
+        live = Path(self.resolve(source)["database_dir"])
+        lease = write(live / f".lease-{os.getpid()}")
+        self.index("bmcweb")
+        self.index("bmcweb")
+        self.assertTrue(first.is_dir(), "a new generation without a lease needs startup grace")
+        for generation in (first, live):
+            for marker in (generation / "manifest.json", generation / ".retired", generation):
+                if marker.exists():
+                    os.utime(marker, (1, 1))
+        self.index("bmcweb")
+        self.assertFalse(first.exists())
+        self.assertTrue((live / "compile_commands.json").is_file())
+        lease.unlink()
+        self.index("bmcweb")
+        self.assertFalse(live.exists())
+
+    def test_driver_hardlink_and_identical_replacement_keep_shards(self):
+        _, source, _, cc, _ = self.make_recipe()
+        self.index("bmcweb")
+        old = Path(self.resolve(source)["database_dir"])
+        shard = write(old / ".cache/clangd/index" / (source.name + ".12345678ABCDEF01.idx"))
+        os.link(cc, self.root / "other recipe compiler")
+        self.assertEqual(self.resolve(source)["state"], "ok")
+        replacement = cc.with_suffix(".new")
+        shutil.copyfile(cc, replacement)
+        replacement.chmod(0o700)
+        replacement.replace(cc)
+        self.assertEqual(self.resolve(source)["state"], "ok")
+        self.index("bmcweb")
+        new = Path(self.resolve(source)["database_dir"])
+        self.assertTrue((new / ".cache/clangd/index" / shard.name).is_file())
+        cc.write_text("#!/bin/sh\nexit 98\n")
+        self.assertEqual(self.resolve(source)["state"], "stale")
+
+    def test_prefers_configured_version_and_then_devtool_workdir(self):
+        old, _, db, _, entries = self.make_recipe()
+        newer, _, newer_db, _, newer_entries = self.make_recipe(version="2.0")
+        checkout = write(self.build / "workspace/sources/bmcweb/real.cpp")
+        entries[0]["file"] = newer_entries[0]["file"] = str(checkout)
+        write(db, json.dumps(entries))
+        write(newer_db, json.dumps(newer_entries))
+        old_log = write(old / "temp/log.do_configure")
+        os.utime(old_log, (1, 1))
+        write(newer / "temp/log.do_configure")
+        self.index("bmcweb")
+        self.assertEqual(self.read_scope(self.resolve(checkout))[0]["directory"], str(newer_db.parent))
+        (checkout.parent / "oe-workdir").symlink_to(old, target_is_directory=True)
+        self.index("bmcweb")
+        self.assertEqual(self.read_scope(self.resolve(checkout))[0]["directory"], str(db.parent))
+
+    def test_resolve_staleness_is_local_but_repair_includes_other_recipes(self):
+        _, file, _, _, _ = self.make_recipe()
+        _, other, db, _, entries = self.make_recipe("phosphor-logging")
+        self.index("bmcweb", "phosphor-logging")
+        entries[0]["arguments"].insert(1, "-DNEW_FLAGS")
+        write(db, json.dumps(entries))
+        clean, stale = self.resolve(file), self.resolve(other)
+        self.assertEqual(clean["state"], "ok")
+        self.assertEqual(stale["state"], "stale")
+        self.assertEqual(clean["index_command"][3:], ["--recipe", "bmcweb", "--recipe", "phosphor-logging"])
+
+    def test_strips_wrappers_without_querying_them(self):
+        _, source, db, cc, entries = self.make_recipe()
+        entry = entries[0]
+        wrapper = executable(self.root / "ccache")
+        entry["arguments"][0:0] = [str(wrapper), "icecc", "distcc"]
+        write(db, json.dumps(entries))
+        self.index("bmcweb")
+        self.assertEqual(self.resolve(source)["query_drivers"], [str(cc)])
+        masquerade = self.root / cc.name
+        masquerade.symlink_to(wrapper)
+        entry["arguments"] = [str(masquerade), *entry["arguments"][4:]]
+        write(db, json.dumps(entries))
+        self.index("bmcweb")
+        self.assertEqual(self.resolve(source)["query_drivers"], [str(cc)])
 
     def test_rejects_unapproved_compilers_and_replacement_symlinks(self):
         _, source, db, cc, entries = self.make_recipe()

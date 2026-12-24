@@ -17,6 +17,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 import uuid
 
 
@@ -25,6 +26,9 @@ FORMAT = 1
 DATABASE = "compile_commands.json"
 RECIPE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]*\Z")
 DRIVER_GLOBS = ",*?[]{}\\\r\n"
+WRAPPERS = {"ccache", "icecc", "distcc"}
+LEASE_NAME = re.compile(r"\.lease-([1-9][0-9]{0,9})\Z")
+LEASE_GRACE_NS = 60 * 10**9
 SHARD_NAME = re.compile(r"(.+)\.[0-9a-fA-F]{16}\.idx\Z")
 SHARD_DIR = Path(".cache/clangd/index")
 LINK_FALLBACK = {errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP, errno.ENOSYS}
@@ -116,7 +120,7 @@ def target(name, tune=""):
             and "nativesdk" not in tune)
 
 
-def discover_work(build, name=None):
+def discover_work(build, names=None):
     work = {}
     for tree in work_trees(build):
         if tree.name != "work":
@@ -124,19 +128,23 @@ def discover_work(build, name=None):
         for tune in children(tree):
             if not tune.is_dir():
                 continue
-            for recipe in [tune / name] if name else children(tune):
+            for recipe in children(tune):
+                if names is not None and recipe.name not in names:
+                    continue
                 if target(recipe.name, tune.name) and recipe.is_dir():
                     versions = [p for p in children(recipe) if p.is_dir()]
                     work.setdefault(recipe.name, []).extend(versions)
     return {name: sorted(set(versions)) for name, versions in work.items()}
 
 
-def databases(workdir):
+def databases(workdir, watched=None):
     """Find B directories in common Yocto layouts without an unbounded tree walk."""
     found = set()
     todo = [(workdir, 0)]
     while todo:
         path, depth = todo.pop()
+        if watched is not None:
+            watched[str(path)] = metadata(path)
         database = path / DATABASE
         exists = database.is_file()
         if exists:
@@ -247,6 +255,27 @@ def checkout_input(build, recipe):
             str(link.readlink()) if link.is_symlink() else None]
 
 
+def selected_workdirs(build, recipe, workdirs, checkout):
+    if len(workdirs) < 2:
+        return workdirs
+    if checkout and checkout[2]:
+        chosen = (devtool(build) / recipe / "oe-workdir").resolve()
+        owned = [workdir for workdir in workdirs if workdir.resolve() == chosen]
+        if owned:
+            return owned[:1]
+    groups = {}
+    for workdir in workdirs:
+        groups.setdefault(workdir.parent.parent, []).append(workdir)
+
+    def rank(workdir):
+        configured = metadata(workdir / "temp/log.do_configure")
+        fallback = configured or metadata(workdir / "build" / DATABASE) or metadata(workdir)
+        return bool(configured), (fallback or [0, 0])[1], str(workdir)
+
+    return sorted(group[0] if len(group) == 1 else max(group, key=rank)
+                  for group in groups.values())
+
+
 def compiler_roots(build, workdir, tree):
     globals_ = sorted({tree.parent, build / "tmp"})
     return (workdir / "recipe-sysroot-native", workdir / "recipe-sysroot",
@@ -257,38 +286,86 @@ def validate_driver(path, roots):
     if not path.is_absolute() or any(c in str(path) for c in DRIVER_GLOBS):
         raise Problem(f"compiler path cannot be passed exactly to clangd: {path}")
     real = path.resolve()
+    if real.name in WRAPPERS:
+        raise Problem(f"compiler resolves to {real.name}, not a real driver: {path}")
     if not (any(under(real, root) for root in roots)
             and any(under(path, root) for root in roots)):
         raise Problem(f"compiler outside approved sysroots: {path}")
-    if not real.is_file() or not os.access(real, os.X_OK):
+    try:
+        info = real.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        info = None
+    if not info or not stat.S_ISREG(info.st_mode) or not os.access(real, os.X_OK):
         raise Problem(f"compiler is not an executable file: {path}")
-    return [str(real), metadata(real), [str(r) for r in roots]]
+    return [str(real), [info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino],
+            [str(r) for r in roots]]
 
 
-def compiler(arg, directory, roots):
+def driver_digest(info, digests):
+    key = tuple(info[1])
+    if key not in digests:
+        fd = os.open(info[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            s = os.fstat(source.fileno())
+            if not stat.S_ISREG(s.st_mode) or (s.st_size, s.st_mtime_ns, s.st_dev, s.st_ino) != key:
+                raise Problem(f"compiler changed before reading: {info[0]}")
+            sha = hashlib.sha256()
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                sha.update(block)
+            s = os.fstat(source.fileno())
+            if (s.st_size, s.st_mtime_ns, s.st_dev, s.st_ino) != key:
+                raise Problem(f"compiler changed while reading: {info[0]}")
+        digests[key] = sha.hexdigest()
+    return digests[key]
+
+
+def same_driver(before, after, digests):
+    if after is None:
+        return False
+    # Older manifests included ctime and had no content digest.
+    if recorded_same_driver(before, after):
+        return True
+    return len(before) > 3 and before[3] == driver_digest(after, digests)
+
+
+def recorded_same_driver(before, after):
+    def stable(info):
+        values = info[1]
+        return values if len(values) == 4 else values[:2] + values[3:]
+
+    return ((before[0] == after[0] and stable(before) == stable(after))
+            or (len(before) > 3 and len(after) > 3 and before[3] == after[3]))
+
+
+def compiler(arg, directory, roots, digests):
     path = Path(arg)
     if arg != path.name or path.is_absolute():
         original = directory / path
         path = absolute(original)
         if path != original and path.resolve() != original.resolve():
             raise Problem(f"ambiguous compiler path through a symlink: {original}")
-        return str(path), validate_driver(path, roots)
+        if not path.is_symlink() or path.resolve().name not in WRAPPERS:
+            info = validate_driver(path, roots)
+            return str(path), [*info, driver_digest(info, digests)]
+        arg = path.name
     if any(c in arg for c in DRIVER_GLOBS):
         raise Problem(f"compiler name cannot be passed exactly to clangd: {arg}")
     # Never search PATH or another recipe's sysroot.
     for root in roots[:2]:
         bindir = root / "usr/bin"
         matches = [p for p in [bindir / arg, *sorted(bindir.glob("*/" + path.name))]
-                   if p.name == arg and (p.exists() or p.is_symlink())]
+                   if p.name == arg and (p.exists() or p.is_symlink())
+                   and not (p.is_symlink() and p.resolve().name in WRAPPERS)]
         if len(matches) == 1:
             path = matches[0]
-            return str(path), validate_driver(path, roots)
+            info = validate_driver(path, roots)
+            return str(path), [*info, driver_digest(info, digests)]
         if len(matches) > 1:
             raise Problem(f"ambiguous compiler in recipe sysroot: {arg}")
-    raise Problem(f"compiler not found in recipe sysroots: {arg}")
+    raise Problem(f"real compiler not found in recipe sysroots (wrappers are not drivers): {arg}")
 
 
-def normalize(entry, workdir, roots, drivers):
+def normalize(entry, workdir, roots, drivers, digests):
     if not isinstance(entry, dict):
         raise Problem("compilation entry must be a JSON object")
     directory, file = entry["directory"], entry["file"]
@@ -311,11 +388,19 @@ def normalize(entry, workdir, roots, drivers):
     if (not isinstance(args, list) or not args or not args[0]
             or not all(isinstance(arg, str) and "\0" not in arg for arg in args)):
         raise Problem("invalid compiler argument list")
+    wrapped = False
+    while args and Path(args[0]).name in WRAPPERS:
+        wrapped = True
+        args = args[1:]
+        if args and args[0] == "--":
+            args = args[1:]
+    if wrapped and (not args or not args[0] or args[0].startswith("-")):
+        raise Problem("compiler wrapper requires a compiler operand; wrapper options are unsupported")
     key = (args[0], directory if "/" in args[0] and not args[0].startswith("/") else "",
            workdir)
     if key not in drivers:
         try:
-            drivers[key] = compiler(args[0], directory_path, roots)
+            drivers[key] = compiler(args[0], directory_path, roots, digests)
         except Problem as error:
             drivers[key] = error
     value = drivers[key]
@@ -401,12 +486,35 @@ def clean_generations(cache, scope):
         if re.fullmatch(r"\." + scope + r"-[a-f0-9]{32}", path.name):
             if path.is_dir() and not path.is_symlink():
                 try:
+                    manifest = path / "manifest.json"
+                    retired = path / ".retired"
+                    # An interrupted writer without a manifest was never discoverable by clients.
+                    marker = retired if retired.is_file() else manifest
+                    if marker.is_file() and time.time_ns() - marker.stat().st_mtime_ns < LEASE_GRACE_NS:
+                        continue
+                    if live_lease(path):
+                        continue
                     shutil.rmtree(path)
                 except OSError as error:
                     warn(f"could not collect retired cache {path}: {error}")
         elif re.fullmatch(r"\." + scope + r"\.next-[a-f0-9]{32}", path.name):
             if path.is_symlink():
                 path.unlink()
+
+
+def live_lease(path):
+    for lease in path.glob(".lease-*"):
+        match = LEASE_NAME.fullmatch(lease.name)
+        if not match:
+            continue
+        try:
+            os.kill(int(match[1]), 0)
+        except (ProcessLookupError, OverflowError):
+            continue
+        except PermissionError:
+            pass
+        return True
+    return False
 
 
 @contextlib.contextmanager
@@ -418,8 +526,12 @@ def generation(cache, scope):
     path.mkdir(mode=0o700)
 
     def publish():
+        old = cache / os.readlink(active) if active.is_symlink() else None
         sync_directory(path)
         link.symlink_to(path.name)
+        if (old and old.parent == cache and re.fullmatch(r"\." + scope + r"-[a-f0-9]{32}", old.name)
+                and old.is_dir() and not old.is_symlink()):
+            (old / ".retired").touch(mode=0o600)
         os.replace(link, active)
         sync_directory(cache)
 
@@ -446,12 +558,12 @@ def decode_database(data, label):
         raise Problem(f"invalid compilation database {label}: {error}") from error
 
 
-def collect_entries(build, workdir, entries, label, drivers, summary):
+def collect_entries(build, workdir, entries, label, drivers, digests, summary):
     tree, _ = work_location(build, workdir)
     roots = compiler_roots(build, workdir, tree)
     for n, entry in enumerate(entries, 1):
         try:
-            normalized, driver_info = normalize(entry, workdir, roots, drivers)
+            normalized, driver_info = normalize(entry, workdir, roots, drivers, digests)
         except (Problem, ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
             summary["rejected"] += 1
             reason = str(error)
@@ -463,18 +575,20 @@ def collect_entries(build, workdir, entries, label, drivers, summary):
         summary["entries"].append(normalized)
 
 
-def collect_recipe(build, recipe, workdirs, drivers):
+def collect_recipe(build, recipe, workdirs, drivers, digests):
+    checkout = checkout_input(build, recipe)
+    workdirs = selected_workdirs(build, recipe, workdirs, checkout)
     summary = {"databases": {}, "drivers": {}, "entries": [], "errors": [],
-               "rejected": 0, "checkout": checkout_input(build, recipe), "source_roots": {},
-               "checkout_built": False}
-    for workdir in sorted(workdirs):
-        for database in databases(workdir):
+               "rejected": 0, "checkout": checkout, "source_roots": {},
+               "checkout_built": False, "workdirs": list(map(str, workdirs)), "watched_dirs": {}}
+    for workdir in workdirs:
+        for database in databases(workdir, summary["watched_dirs"]):
             try:
                 data, info = input_file(database)
                 summary["databases"][str(database)] = info
                 entries = decode_database(data, database)
                 before = len(summary["entries"])
-                collect_entries(build, workdir, entries, database, drivers, summary)
+                collect_entries(build, workdir, entries, database, drivers, digests, summary)
                 roots = Counter(source_root(workdir, Path(entry["file"]))
                                 for entry in summary["entries"][before:])
                 if roots:
@@ -523,7 +637,7 @@ def kernel_entry_roots(layout):
             str(layout[3].with_name("kernel-build-artifacts"))]
 
 
-def collect_kernel(build, layout, destination, drivers):
+def collect_kernel(build, layout, destination, drivers, digests):
     recipe, workdir, obj, root = layout
     generator = root / "scripts/clang-tools/gen_compile_commands.py"
     if not under(generator.resolve(), root.resolve()):
@@ -550,7 +664,7 @@ def collect_kernel(build, layout, destination, drivers):
     summary = {"drivers": {}, "entries": [], "errors": [], "rejected": 0,
                "checkout": checkout_input(build, recipe)}
     collect_entries(build, workdir, decode_database(raw.read_bytes(), generator),
-                    generator, drivers, summary)
+                    generator, drivers, digests, summary)
     raw.unlink()
     inputs = {"object": str(obj), "root": str(root), "config": config,
               "generator": script, "commands": cmd_inputs,
@@ -558,9 +672,10 @@ def collect_kernel(build, layout, destination, drivers):
     return recipe, summary, inputs
 
 
-def check_drivers(summary, trusted=None):
+def check_drivers(summary, trusted=None, digests=None):
     safe, changed = [], False
     trusted = {} if trusted is None else trusted
+    digests = {} if digests is None else digests
     for path, previous in summary["drivers"].items():
         key = (path, tuple(previous[2]))
         if key not in trusted:
@@ -571,21 +686,26 @@ def check_drivers(summary, trusted=None):
         actual = trusted[key]
         if actual is not None:
             safe.append(path)
-        changed |= actual != previous
+        try:
+            changed |= not same_driver(previous, actual, digests)
+        except (OSError, Problem):
+            changed = True
     return safe, changed
 
 
-def recipe_state(build, recipe, summary, workdirs=None, trusted=None):
+def recipe_state(build, recipe, summary, workdirs, driver_changed):
     reason = changed_recipe_inputs(build, recipe, summary)
     if reason:
         return reason
-    if workdirs is None:
-        workdirs = discover_work(build, recipe).get(recipe, [])
-    # Known inputs use stat only. Scan the selected recipe's B directories to find new inputs.
-    now = {str(path) for workdir in workdirs for path in databases(workdir)}
-    if summary["databases"].keys() != now:
-        return "An input compilation database was added or removed."
-    if check_drivers(summary, trusted)[1]:
+    workdirs = selected_workdirs(build, recipe, workdirs, summary["checkout"])
+    if summary.get("workdirs", list(map(str, workdirs))) != list(map(str, workdirs)):
+        return "The selected recipe work directory changed."
+    watched = summary.get("watched_dirs")
+    if watched is None or any(metadata(Path(path)) != previous for path, previous in watched.items()):
+        now = {str(path) for workdir in workdirs for path in databases(workdir)}
+        if summary["databases"].keys() != now:
+            return "An input compilation database was added or removed."
+    if driver_changed:
         return "A validated compiler changed or is no longer safe."
     return None
 
@@ -647,7 +767,7 @@ def driver_identities(recipes):
     identities = {}
     for _, recipe in sorted(recipes.items()):
             for path, info in recipe["drivers"].items():
-                identities.setdefault(path, []).append(info[:2])
+                identities.setdefault(path, []).append(info)
     return identities
 
 
@@ -675,7 +795,9 @@ def reuse_shards(previous, destination, entries, recipes, old_manifest):
                    if old.get(file) != entries.get(file)}
     for file, entry in entries.items():
             driver = entry["arguments"][0]
-            if new_drivers.get(driver) != old_drivers.get(driver):
+            new, old_info = new_drivers.get(driver, []), old_drivers.get(driver, [])
+            if len(new) != len(old_info) or any(
+                    not recorded_same_driver(a, b) for a, b in zip(old_info, new)):
                 changed.add(Path(file).name)
 
     target = destination / SHARD_DIR
@@ -739,16 +861,17 @@ def write_scope(cache, scope, build, names, work, layout=None):
         recipes = {}
     clean_generations(cache, scope)
     drivers = {}
+    digests = {}
     with generation(cache, scope) as (destination, publish):
         kernel = None
         if layout:
-            name, summary, kernel = collect_kernel(build, layout, destination, drivers)
+            name, summary, kernel = collect_kernel(build, layout, destination, drivers, digests)
             recipes[name] = summary
             if kernel_state(build, {"kernel": kernel, "recipes": recipes}):
                 raise Problem("kernel inputs changed during indexing; retry when the build is idle")
         else:
             for name in names:
-                recipes[name] = collect_recipe(build, name, work.get(name, []), drivers)
+                recipes[name] = collect_recipe(build, name, work.get(name, []), drivers, digests)
         failures, failed_inputs, rejected = {}, {}, 0
         checked = {}
         for name in list(recipes):
@@ -760,7 +883,7 @@ def write_scope(cache, scope, build, names, work, layout=None):
                 del recipes[name]
                 continue
             # Never publish newly unsafe retained commands even if their recipe was not requested.
-            safe, _ = check_drivers(summary, checked)
+            safe, _ = check_drivers(summary, checked, digests)
             if set(safe) != set(summary["drivers"]):
                 if name in names:
                     raise Problem(f"compiler changed safety status while indexing {name}")
@@ -875,13 +998,15 @@ def status(args):
         names.update(kernel["recipes"])
     recipes = {}
     trusted = {}
+    digests = {}
     kstate = kernel_state(build, kernel, trusted) if kernel and kernel["files"] else None
     for name in sorted(names):
         if kernel and kernel["files"] and name in kernel["recipes"]:
             reason = kstate
             state = "stale" if reason else "indexed"
         elif name in indexed:
-            reason = recipe_state(build, name, indexed[name], work.get(name, []), trusted)
+            changed = check_drivers(indexed[name], trusted, digests)[1]
+            reason = recipe_state(build, name, indexed[name], work.get(name, []), changed)
             state = "stale" if reason else "indexed"
         else:
             failure = userspace["failures"].get(name) if userspace else None
@@ -1012,6 +1137,13 @@ def resolve_file(args, result):
         return
     recipes = manifest["recipes"]
     trusted = {}
+    digests = {}
+    safe_drivers = {}
+    changed_drivers = {}
+    for recipe, summary in recipes.items():
+        safe, changed_drivers[recipe] = check_drivers(summary, trusted, digests)
+        for driver in summary["drivers"]:
+            safe_drivers[driver] = safe_drivers.get(driver, True) and driver in safe
     if scope == "kernel":
         inputs = manifest["kernel"]
         if (not any(under(real, Path(p)) or under(path, Path(p)) for p in inputs["roots"])
@@ -1022,6 +1154,13 @@ def resolve_file(args, result):
             result["recipe"] = next(iter(recipes))
         reason = kernel_state(build, manifest, trusted)
     else:
+        work = discover_work(build, recipes.keys())
+        reasons = {recipe: recipe_state(build, recipe, summary, work.get(recipe, []),
+                                        changed_drivers[recipe])
+                   for recipe, summary in recipes.items()}
+        for recipe in sorted(reasons):
+            if recipe != name and reasons[recipe]:
+                result["index_command"].extend(("--recipe", recipe))
         if name not in recipes:
             result.update(state="unindexed", reason=f"{name} is not included in the cached database.")
             return
@@ -1029,29 +1168,14 @@ def resolve_file(args, result):
         if tree and len(parts) >= 4 and parts[3] in {"recipe-sysroot", "recipe-sysroot-native"}:
             workdir = str(tree.joinpath(*parts[:3]))
             result["recipe_root"] = recipes[name]["source_roots"].get(workdir, result["recipe_root"])
-        reason = recipe_state(build, name, recipes[name], trusted=trusted)
+        reason = reasons[name]
         if not reason and in_checkout and not recipes[name]["checkout_built"]:
             result.update(state="unindexed",
                           reason="No compile commands from this devtool checkout; it may not be built.")
             return
-        if not reason:
-            for recipe, summary in recipes.items():
-                if recipe != name and changed_recipe_inputs(build, recipe, summary):
-                    reason = "Inputs for another recipe in this cached database changed."
-                    break
-    query = set()
-    signatures = {}
-    stale_drivers = False
-    for summary in recipes.values():
-        safe, changed = check_drivers(summary, trusted)
-        for driver in summary["drivers"]:
-            signatures[driver] = signatures.get(driver, True) and driver in safe
-        stale_drivers |= changed
-    if stale_drivers and not reason:
-        reason = "A validated compiler changed or is no longer safe."
-    query.update(driver for driver, safe in signatures.items() if safe)
     result.update(state="stale" if reason else "ok", reason=reason,
-                  database_dir=str(directory), query_drivers=sorted(query))
+                  database_dir=str(directory),
+                  query_drivers=sorted(path for path, safe in safe_drivers.items() if safe))
 
 
 def main():

@@ -338,6 +338,9 @@ Repeat `--recipe` to index several recipes at once, or use `--all` for all
 available target userspace recipes. Selected recipes replace their prior
 entries without discarding other recipes. For duplicate source files the first
 valid entry wins, ordered by recipe name, then database path, then entry order.
+For each target, the index uses the devtool `oe-workdir` when present or the
+most recently configured work directory. `resolve` reports staleness for the
+open file's recipe; its `index_command` also refreshes any other stale recipes.
 Kernel commands are generated separately; if several kernel builds are found,
 pass the desired kernel object directory with `--kernel`.
 
@@ -346,7 +349,10 @@ under `${XDG_CACHE_HOME:-~/.cache}/yocto-clangd`. Re-index after a build or
 devtool change; publishing carries over clangd shards except for new, removed
 or changed compile commands. clangd validates its own shard format. For manual
 clangd use, take `--compile-commands-dir` from `database_dir` and
-`--query-driver` from the comma-joined exact paths in `query_drivers`. Use only
+`--query-driver` from the comma-joined exact paths in `query_drivers`. Keep
+an empty `.lease-<pid>` in that directory while your client uses it, where
+`<pid>` is that client's process ID. Known compiler wrappers (`ccache`,
+`icecc`, and `distcc`) are bypassed, not passed to clangd. Use only
 trusted builds: clangd can execute those compiler paths, and `--kernel` runs
 the build's own kernel generator. Start with selected recipes and a small
 clangd job count.

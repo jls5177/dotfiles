@@ -348,6 +348,7 @@ class YoctoClangdTests(unittest.TestCase):
         root = self.build / "tmp/work-shared/qemuarm64/kernel-source"
         source = write(root / "drivers/demo.c")
         header = write(root / "include/demo.h")
+        (obj / "source").symlink_to(root, target_is_directory=True)
         write(root / "scripts/clang-tools/gen_compile_commands.py", f"""
 import argparse, json, os, time
 from pathlib import Path
@@ -364,7 +365,7 @@ if marker:
     time.sleep(25)
 entries = [{{'directory': a.d, 'file': {str(source)!r}, 'arguments': [
     {cc.name!r}, '-mabi=lp64', '-nostdinc', '-fconserve-stack', '-I./include',
-    '-I' + os.path.relpath({str(root / "arch")!r}, a.d), '-I' + {str(root / "include")!r}, '-DOTHER=' + {str(root)!r} + '-old', '-c', {str(source)!r}
+    '-I' + os.path.relpath({str(root / "arch")!r}, a.d), '-isystem', 'source/lib', '-Isource/net', '-I' + {str(root / "include")!r}, '-DOTHER=' + {str(root)!r} + '-old', '-c', {str(source)!r}
 ]}}]
 entries.append(dict(entries[0], arguments=['gcc', '-c', {str(source)!r}]))
 Path(a.o).write_text(json.dumps(entries))
@@ -388,6 +389,9 @@ Path(a.o).write_text(json.dumps(entries))
         obj, cmd, source, _ = self.make_kernel()
         kernel = source.parents[1]
         self.set_version(kernel, "6.1.51")
+        self.assertEqual(self.resolve(self.make_checkout("workspace one/unbuilt") / "drivers/demo.c")["choices"], [],
+                         "offered a build that does not say what it compiled")
+        write(obj / "include/config/kernel.release", "6.1.51-demo\n")
         checkout = self.make_checkout("workspace one/linux tree", "6.1.60")
         files = sorted(checkout.rglob("*"))
         r = self.resolve(checkout / "drivers/new.c")
@@ -402,7 +406,8 @@ Path(a.o).write_text(json.dumps(entries))
         self.assertEqual((entry["file"], entry["directory"]), (str(checkout / "drivers/demo.c"), str(obj)))
         self.assertIn("-I./include", entry["arguments"], "generated headers come from the build")
         self.assertIn(f"-I{checkout}/include", entry["arguments"])
-        self.assertIn(f"-I{checkout}/arch", entry["arguments"], "a relative path still leads to the build's tree")
+        for argument in (f"-I{checkout}/arch", f"{checkout}/lib", f"-I{checkout}/net"):
+            self.assertIn(argument, entry["arguments"], "a relative path still leads to the build's tree")
         self.assertIn(f"-DOTHER={kernel}-old", entry["arguments"], "a longer name was rewritten")
         self.assertIn(str(self.build), entry["arguments"][0])
         self.assertEqual(sorted(checkout.rglob("*")), files, "the checkout was changed")
@@ -432,6 +437,10 @@ Path(a.o).write_text(json.dumps(entries))
             (self.build / "tmp").mkdir(exist_ok=True)
             obj, _, source, _ = self.make_kernel()
             self.set_version(source.parents[1], version)
+            if name == "other":
+                write(obj / "include/config/kernel.release", version + "\n")
+            else:
+                write(obj / "include/generated/utsrelease.h", f'#define UTS_RELEASE "{version}-demo"\n')
             objects.append((obj, source.parents[1]))
         r = self.resolve(checkout / "drivers/demo.c")
         self.assertEqual([(c["kernel"], c["object"]) for c in r["choices"]],
@@ -466,8 +475,9 @@ Path(a.o).write_text(json.dumps(entries))
         database.unlink()
 
         link = first.parents[1] / "linked"
+        self.make_build("elsewhere")
         link.symlink_to(self.make_checkout("elsewhere/linked tree"), target_is_directory=True)
-        self.assertEqual(self.resolve(link / "drivers/demo.c")["state"], "missing", "found through the link")
+        self.assertEqual(self.resolve(link / "drivers/demo.c")["build"], str(first), "found through the link")
         own = self.make_checkout("workspace one/configured")
         write(own / "compile_commands.json", "[]")
         self.assertEqual(self.resolve(own / "drivers/demo.c")["state"], "none")

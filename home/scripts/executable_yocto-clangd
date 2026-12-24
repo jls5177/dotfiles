@@ -286,13 +286,20 @@ def kernel_version(root):
     return tuple(int(match[1]) for match in found) if all(found) else None
 
 
-def built_version(obj, root):
-    """Return the version an object directory was built from; its source tree may have moved on since."""
-    try:
-        match = re.match(r"(\d+)\.(\d+)\.(\d+)", (obj / "include/config/kernel.release").read_text())
-    except (OSError, UnicodeDecodeError):
-        match = None
-    return tuple(map(int, match.groups())) if match else kernel_version(root)
+def built_version(obj):
+    """Return the version an object directory was built from, or None if it does not say.
+
+    Its source tree cannot tell: with EXTERNALSRC that is a checkout which may have moved on since.
+    """
+    for name, pattern in (("include/config/kernel.release", r"(\d+)\.(\d+)\.(\d+)"),
+                          ("include/generated/utsrelease.h", r'#define UTS_RELEASE "(\d+)\.(\d+)\.(\d+)')):
+        try:
+            match = re.match(pattern, (obj / name).read_text())
+        except (OSError, UnicodeDecodeError):
+            continue
+        if match:
+            return tuple(map(int, match.groups()))
+    return None
 
 
 def dotted(version):
@@ -318,12 +325,12 @@ def workspace_builds(path):
 
 def kernel_choices(checkout, logical, every):
     """Return (whether there are builds, the kernel builds whose settings suit checkout, best first)."""
-    builds = workspace_builds(checkout) or workspace_builds(logical)
+    builds = list(dict.fromkeys(workspace_builds(logical) + workspace_builds(checkout)))
     version = kernel_version(checkout)
     layouts = [(build, layout) for build in builds for layout in kernel_layout(build)]
     # Stable updates keep the same configuration and headers, so compare only the first two numbers.
     layouts = [(build, layout) for build, layout in layouts
-               if (built_version(layout[2], layout[3]) or ())[:2] == version[:2]]
+               if (built_version(layout[2]) or ())[:2] == version[:2]]
     try:
         remotes = (checkout / ".git/config").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -332,13 +339,14 @@ def kernel_choices(checkout, logical, every):
     related = {str(layout[2]) for _, layout in layouts
                if layout[3].resolve() == checkout or re.search(rf"= {re.escape(str(layout[3]))}/?$", remotes, re.M)}
     choices = [{"build": str(build), "object": str(layout[2]), "recipe": layout[0],
-                "kernel": dotted(built_version(layout[2], layout[3]))} for build, layout in layouts
+                "kernel": dotted(built_version(layout[2]))} for build, layout in layouts
                if every or not related or str(layout[2]) in related]
     return bool(builds), sorted(choices, key=lambda c: (c["object"] not in related, c["kernel"] != dotted(version),
                                                         c["object"]))
 
 
-PATH_OPTION = re.compile(r"(-I|-isystem|-iquote|-idirafter|-include|-imacros)?(\.\.?/.*|\.\.?)$")
+# A relative path, on its own or joined to an option.
+PATH_OPTION = re.compile(r"(-I|-isystem|-iquote|-idirafter|-include|-imacros)([^/].*)|([^-/][^=]*/.*|\.\.?)")
 
 
 def use_checkout(entries, obj, root, checkout):
@@ -350,11 +358,12 @@ def use_checkout(entries, obj, root, checkout):
         match = PATH_OPTION.fullmatch(argument)
         if not match:
             return argument
-        key = (directory, match[2])
+        path = match[2] or match[3]
+        key = (directory, path)
         if key not in relative:
-            real = (Path(directory) / match[2]).resolve()
+            real = (Path(directory) / path).resolve()
             inside_tree = under(real, root.resolve()) and not under(real, obj.resolve())
-            relative[key] = str(checkout / real.relative_to(root.resolve())) if inside_tree else match[2]
+            relative[key] = str(checkout / real.relative_to(root.resolve())) if inside_tree else path
         return (match[1] or "") + relative[key]
 
     trees = {str(root), str(root.resolve())}
@@ -1274,7 +1283,7 @@ def index(args):
             raise Problem("multiple kernel builds found; pass one object directory as BUILD: "
                           + ", ".join(str(item[2]) for item in layouts))
         layout = (matching or layouts)[0]
-        built = built_version(layout[2], layout[3]) if source else None
+        built = built_version(layout[2]) if source else None
         if source and (built or ())[:2] != kernel_version(source)[:2]:
             raise Problem(f"the build has Linux {dotted(built or ('unknown',))}, "
                           f"but {source} is {dotted(kernel_version(source))}; its settings would not fit")
@@ -1438,7 +1447,7 @@ def resolve_checkout(checkout, logical, choose, result):
     kernel = manifest["kernel"] if manifest and manifest["files"] else None
     reason = None
     if kernel and kernel.get("source") == str(checkout) and Path(kernel["object"]).is_dir() and not choose:
-        built = built_version(Path(kernel["object"]), Path(kernel["root"]))
+        built = built_version(Path(kernel["object"]))
         if (built or ())[:2] == kernel_version(checkout)[:2]:
             name, summary = next(iter(manifest["recipes"].items()))
             trusted = {}

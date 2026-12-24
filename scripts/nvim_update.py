@@ -115,6 +115,7 @@ def main():
         subprocess.run([sys.executable, str(ROOT / "tests/test_sourcegraph.py")],
                        cwd=ROOT, env={**env, "NVIM_BIN": nvim}, check=True)
         fixture = Path(env["HOME"])
+        (fixture / ".git").mkdir()
         (fixture / "meta").mkdir()
         (fixture / "kernel").mkdir()
         (fixture / "meta/fixture.bb").write_text("require fixture.inc\n")

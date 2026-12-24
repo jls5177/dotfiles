@@ -148,5 +148,8 @@ end
 vim.schedule(function()
   local ok, err = xpcall(run, debug.traceback)
   vim.fn.writefile({ ok and "pass" or tostring(err) }, "keypress-result.txt")
+  if not ok then
+    io.stderr:write(tostring(err) .. "\n")
+  end
   vim.cmd(ok and "qa!" or "cquit!")
 end)

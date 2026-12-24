@@ -9,7 +9,10 @@ local function run()
   -- Starting Copilot would fetch its server and use credentials. Load its spec
   -- and mappings without attaching the service in the fixture.
   package.loaded["copilot"] = { setup = function() end }
-  package.loaded["copilot.client"] = { buf_attach = function() end, buf_detach_if_attached = function() end }
+  package.loaded["copilot.client"] = {
+    buf_attach = function() end, buf_detach_if_attached = function() end, is_disabled = function() return false end,
+  }
+  package.loaded["copilot.command"] = { disable = function() end }
   package.loaded["copilot.suggestion"] = {
     accept = function() accepted = true end, setup = function() end, dismiss = function() end,
   }

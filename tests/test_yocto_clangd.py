@@ -1,0 +1,284 @@
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import unittest
+import uuid
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOL = ROOT / "home/scripts/executable_yocto-clangd"
+
+
+def write(path, text=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def executable(path):
+    write(path, "#!/bin/sh\nexit 99\n").chmod(0o700)
+    return path
+
+
+class YoctoClangdTests(unittest.TestCase):
+    def setUp(self):
+        self.root = ROOT / f".yocto-test-{uuid.uuid4().hex}"
+        self.root.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree, self.root)
+        self.cache = self.root / "cache with spaces"
+        self.build = self.make_build("workspace one")
+        self.env = dict(os.environ, XDG_CACHE_HOME=str(self.cache), HOME=str(self.root),
+                        TMPDIR=str(self.root), PYTHONDONTWRITEBYTECODE="1")
+
+    def make_build(self, workspace):
+        root = self.root / workspace / "build" / "qemuarm64"
+        (root / "conf").mkdir(parents=True)
+        (root / "tmp").mkdir()
+        return root
+
+    def make_recipe(self, name="bmcweb", build=None, tmp="tmp", nested="", src="git"):
+        build = build or self.build
+        work = build / tmp / "work" / "cortex-a35-poky-linux" / name / "1.0"
+        bdir = work / "build" / nested
+        cc = executable(work / "recipe-sysroot-native/usr/bin/aarch64-poky-linux/aarch64-poky-linux-g++")
+        source = write(work / src / "main source.cpp")
+        db = bdir / "compile_commands.json"
+        args = [cc.name, "-DNAME=a b", "-c", os.path.relpath(source, bdir)]
+        entries = [{"file": args[-1], "directory": str(bdir), "arguments": args}]
+        write(db, json.dumps(entries))
+        return work, source, db, cc, entries
+
+    def run_tool(self, *args, exit=0, env=None):
+        result = subprocess.run([sys.executable, str(TOOL), *map(str, args)],
+                                env=env or self.env, text=True, capture_output=True,
+                                timeout=10)
+        self.assertEqual(result.returncode, exit, result.stderr or result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        return result
+
+    def index(self, *names, build=None, exit=0):
+        recipes = [value for name in names for value in ("--recipe", name)]
+        return self.run_tool("index", build or self.build, *recipes, "--json", exit=exit)
+
+    def resolve(self, path):
+        return json.loads(self.run_tool("resolve", "--json", path).stdout)
+
+    def status(self):
+        return json.loads(self.run_tool("status", self.build, "--json").stdout)
+
+    def read_scope(self, result):
+        return json.loads((Path(result["database_dir"]) / "compile_commands.json").read_text())
+
+    def test_normalizes_command_and_arguments_and_merges_by_recipe(self):
+        _, source, db, cc, entries = self.make_recipe(nested="target build")
+        first = entries[0]
+        first["command"] = " ".join(map(shlex.quote, first.pop("arguments")))
+        entries.append(dict(first, command=first["command"].replace("a b", "different")))
+        write(db, json.dumps(entries))
+        self.assertIn("bmcweb", self.run_tool("index", self.build, exit=1).stderr)
+        run = json.loads(self.index("bmcweb", build=db).stdout)
+        self.assertEqual(run["scopes"]["userspace"]["duplicates"][str(source)], ["bmcweb"] * 2)
+        result = self.resolve(source)
+        self.assertEqual(result["state"], "ok")
+        self.assertEqual(result["query_drivers"], [str(cc)])
+        self.assertEqual(self.read_scope(result), [
+            {"directory": str(db.parent), "file": str(source),
+             "arguments": [str(cc), "-DNAME=a b", "-c", entries[0]["file"]]}])
+        _, other, other_db, _, _ = self.make_recipe("phosphor-logging", src="sources-unpack/source")
+        self.assertEqual(self.resolve(other)["state"], "unindexed")
+        self.index("phosphor-logging")
+        self.assertEqual({item["file"] for item in self.read_scope(self.resolve(other))},
+                         {str(other), str(source)})
+        other_db.unlink()
+        self.index("phosphor-logging", exit=1)
+        self.assertEqual([item["file"] for item in self.read_scope(self.resolve(source))],
+                         [str(source)])
+
+    def test_two_builds_and_symlink_protection(self):
+        work, source, _, cc, _ = self.make_recipe()
+        b2 = self.make_build("workspace two")
+        _, other, _, other_cc, _ = self.make_recipe(build=b2, tmp="multiconfig/sim/tmp")
+        header = write(work / "recipe-sysroot/usr/include/test.hpp")
+        alias = self.root / "alias.hpp"
+        alias.symlink_to(header)
+        r = self.resolve(alias)
+        self.assertEqual((r["state"], r["recipe"], r["protected"]), ("missing", "bmcweb", True))
+        self.assertFalse(self.cache.exists())
+        self.index("bmcweb")
+        self.index("bmcweb", build=b2)
+        r, second = self.resolve(alias), self.resolve(other)
+        self.assertEqual(r["recipe_root"], str(source.parent))
+        self.assertEqual(second["state"], "ok")
+        self.assertNotEqual(r["database_dir"], second["database_dir"])
+        self.assertEqual(r["query_drivers"], [str(cc)])
+        self.assertEqual(second["query_drivers"], [str(other_cc)])
+        plain = write(self.root / "ordinary.c")
+        self.assertEqual(self.resolve(plain)["state"], "none")
+
+    def test_stale_database_checkout_and_shards(self):
+        work, source, db, _, entries = self.make_recipe(src="sources-unpack/source")
+        self.index("bmcweb")
+        initial = self.resolve(source)
+        index = Path(initial["database_dir"]) / ".cache/clangd/index"
+        stale_shard = write(index / "main.idx")
+        entries[0]["arguments"].insert(1, "-DREBUILT")
+        write(db, json.dumps(entries))
+        self.assertEqual(self.resolve(source)["state"], "stale")
+        self.assertEqual(self.status()["recipes"]["bmcweb"]["state"], "stale")
+        self.index("bmcweb")
+        self.assertFalse(stale_shard.exists())
+        self.assertIn("-DREBUILT", self.read_scope(self.resolve(source))[0]["arguments"])
+        outside = self.root / "external checkout" / "bmcweb"
+        file = write(outside / "lib" / "edit.cpp")
+        (outside / "oe-workdir").symlink_to(work, target_is_directory=True)
+        checkout = self.build / "workspace/sources/bmcweb"
+        checkout.parent.mkdir(parents=True)
+        checkout.symlink_to(outside, target_is_directory=True)
+        for path in (checkout / "lib/edit.cpp", file):
+            resolved = self.resolve(path)
+            self.assertFalse(resolved["protected"])
+            self.assertEqual((resolved["state"], resolved["recipe_root"]),
+                             ("stale", str(outside)))
+        self.index("bmcweb")
+        r = self.resolve(file)
+        self.assertEqual(r["state"], "unindexed")
+        self.assertIn("not be built", r["reason"])
+        db_entry = dict(entries[0], file=str(file))
+        write(db, json.dumps([db_entry]))
+        self.index("bmcweb")
+        self.assertEqual(self.resolve(file)["state"], "ok")
+        checkout.unlink()
+        self.index("bmcweb")
+        db.unlink()
+        self.assertIn("removed", self.resolve(source)["reason"])
+
+    def test_rejects_unapproved_compilers_and_replacement_symlinks(self):
+        _, source, db, cc, entries = self.make_recipe()
+        _, _, _, other, _ = self.make_recipe("phosphor-logging")
+        outside = executable(self.root / "outside-g++")
+        hostile = []
+        for path in (other, outside, cc.with_name("g++[fake]")):
+            hostile.append(dict(entries[0], arguments=[str(path), "-c", "any"]))
+        write(db, json.dumps(hostile))
+        result = self.index("bmcweb", exit=1)
+        self.assertIn("outside approved sysroots", result.stderr)
+        self.assertIn("passed exactly", result.stderr)
+        self.assertEqual(self.status()["recipes"]["bmcweb"]["state"], "not-indexable")
+        write(db, json.dumps(entries))
+        self.assertEqual(self.status()["recipes"]["bmcweb"]["state"], "unindexed")
+        self.index("bmcweb")
+        cc.unlink()
+        cc.symlink_to(outside)
+        response = self.resolve(source)
+        self.assertEqual((response["state"], response["query_drivers"]), ("stale", []))
+        self.assertIn("outside approved sysroots", self.index("bmcweb", exit=1).stderr)
+
+    def test_all_skips_non_target_and_reports_unbuilt_reasons(self):
+        for name in ("bmcweb", "bmcweb-native", "nativesdk-bmcweb", "gcc-cross-aarch64"):
+            self.make_recipe(name)
+        work, _, db, _, _ = self.make_recipe("make-demo")
+        db.unlink()
+        write(work / "temp/log.do_compile")
+        write(self.build / "workspace/sources/draft/file.c")
+        self.make_recipe("unknown-demo")[2].unlink()
+        self.run_tool("index", self.build, "--all", "--json")
+        recipes = self.status()["recipes"]
+        self.assertEqual(set(recipes), {"bmcweb", "make-demo", "draft", "unknown-demo"})
+        self.assertEqual(recipes["bmcweb"]["state"], "indexed")
+        for name, reason in [("make-demo", "probably Make or Autotools"),
+                             ("draft", "Not built"), ("unknown-demo", "Unknown")]:
+            self.assertEqual(recipes[name]["state"], "not-indexable")
+            self.assertIn(reason, recipes[name]["reason"])
+
+    def test_cache_redirect_into_build_is_rejected(self):
+        self.make_recipe()
+        self.cache.mkdir()
+        (self.cache / "yocto-clangd").symlink_to(self.build / "conf", target_is_directory=True)
+        result = self.index("bmcweb", exit=1)
+        self.assertIn("outside the build", result.stderr)
+        self.assertEqual(list((self.build / "conf").iterdir()), [])
+
+    def make_kernel(self):
+        work, _, _, cc, _ = self.make_recipe("linux-demo")
+        obj = work / "linux-qemuarm64-build"
+        write(obj / ".config", "# generated\n")
+        cmd = write(obj / "drivers/.demo.o.cmd", "command line\n")
+        root = self.build / "tmp/work-shared/qemuarm64/kernel-source"
+        source = write(root / "drivers/demo.c")
+        header = write(root / "include/demo.h")
+        write(root / "scripts/clang-tools/gen_compile_commands.py", f"""
+import argparse, json, os, time
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument('-d')
+p.add_argument('-o')
+p.add_argument('path')
+a = p.parse_args()
+assert a.path == a.d == {str(obj)!r}
+assert Path(a.path) not in Path(a.o).parents
+marker = os.environ.get('TEST_GENERATOR_MARKER')
+if marker:
+    Path(marker).touch()
+    time.sleep(25)
+entries = [{{'directory': a.d, 'file': {str(source)!r}, 'arguments': [
+    {cc.name!r}, '-mabi=lp64', '-nostdinc', '-fconserve-stack', '-c', {str(source)!r}
+]}}]
+Path(a.o).write_text(json.dumps(entries))
+""")
+        return obj, cmd, source, header
+
+    def test_kernel_separate_scope_and_detects_build_changes(self):
+        _, user, _, _, _ = self.make_recipe()
+        obj, cmd, source, header = self.make_kernel()
+        self.index("bmcweb")
+        self.run_tool("index", obj, "--kernel")
+        r = self.resolve(header)
+        self.assertEqual((r["scope"], r["recipe"], r["state"], r["protected"]),
+                         ("kernel", "linux-demo", "ok", True))
+        self.assertEqual(r["kernel_root"], str(source.parents[1]))
+        self.assertEqual(self.resolve(cmd)["scope"], "kernel")
+        args = self.read_scope(r)[0]["arguments"]
+        self.assertNotIn("-mabi=lp64", args)
+        self.assertIn("-nostdinc", args)
+        self.assertIn("-fconserve-stack", args)
+        self.assertNotEqual(r["database_dir"], self.resolve(user)["database_dir"])
+        write(cmd, "different command\n")
+        self.assertEqual(self.resolve(header)["state"], "stale")
+        self.assertEqual(self.status()["scopes"]["kernel"]["state"], "stale")
+
+    def test_killed_writer_keeps_old_generation_and_lock_is_released(self):
+        obj, _, source, _ = self.make_kernel()
+        self.run_tool("index", obj, "--kernel")
+        previous = self.resolve(source)["database_dir"]
+        marker = self.root / "generator-ready"
+        waiter = subprocess.Popen(
+            [sys.executable, str(TOOL), "index", str(obj), "--kernel"],
+            env=dict(self.env, TEST_GENERATOR_MARKER=str(marker)),
+            start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not marker.exists() and time.monotonic() < deadline and waiter.poll() is None:
+                time.sleep(0.02)
+            self.assertTrue(marker.exists(), "index never reached generator")
+            self.assertIn("another index run", self.run_tool("index", obj, "--kernel", exit=1).stderr)
+            self.assertEqual(self.resolve(source)["database_dir"], previous)
+        finally:
+            if waiter.poll() is None:
+                os.killpg(waiter.pid, signal.SIGKILL)
+            waiter.wait(timeout=5)
+        self.assertEqual(self.resolve(source)["database_dir"], previous)
+        self.run_tool("index", obj, "--kernel")
+        current = Path(self.resolve(source)["database_dir"])
+        self.assertNotEqual(str(current), previous)
+        self.assertEqual(list(current.parent.glob(".kernel-*")), [current])
+
+
+if __name__ == "__main__":
+    unittest.main()

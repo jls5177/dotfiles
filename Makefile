@@ -84,6 +84,7 @@ test:
 	@python3 tests/test_shells.py
 	@python3 tests/test_packages.py
 	@python3 tests/test_mac_workspace.py
+	@python3 tests/test_yocto_clangd.py
 
 .PHONY: check-packages mas
 check-packages:

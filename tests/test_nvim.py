@@ -253,6 +253,11 @@ class NeovimTests(Profile):
           local copilot = require("editor.copilot")
           local state = require("editor.state")
           state.write(state.dir .. "/copilot-mode", "inline\\n")
+          local real_root = vim.fs.root
+          vim.fs.root = function(path, markers)
+            local found = real_root(path, markers)
+            return found and vim.startswith(found, root .. "/") and found or nil
+          end
           assert(not copilot.should_attach(open("loose.c")), "inline attached to a loose file")
           for _, name in ipairs(vim.json.decode(vim.env.TEST_SECRET_NAMES)) do
             assert(not copilot.allowed(open("repo/" .. name)), "credential was eligible: " .. name)

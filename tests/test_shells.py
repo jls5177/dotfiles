@@ -154,6 +154,7 @@ util::linux_distro() {{ printf '%s\\n' "{family}"; }}
                             self.assertEqual("40-amazon.fish" in targets, email.endswith("@amazon.com"))
                             self.assertEqual("40-microsoft.fish" in targets, email.endswith("@microsoft.com"))
                             self.assertEqual("30-macos.fish" in targets, platform == "darwin")
+                            self.assertEqual("00-cachyos.fish" in targets, platform == "linux-cachyos")
                             self.assertEqual("41-midway.fish" in targets,
                                              platform == "darwin" and email.endswith("@amazon.com"))
                         self.assertIn(".config/starship.toml", targets)

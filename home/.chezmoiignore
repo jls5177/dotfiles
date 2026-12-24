@@ -95,6 +95,10 @@ scripts/vpn-onetouch
 .config/fish/conf.d/41-midway.fish
 {{- end }}
 
+{{- if ne (get . "osid") "linux-cachyos" }}
+.config/fish/conf.d/00-cachyos.fish
+{{- end }}
+
 {{- if ne .chezmoi.os "windows" }}
 Documents
 {{ else }}

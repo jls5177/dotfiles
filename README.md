@@ -88,6 +88,11 @@ A fresh Fish installation does not download Oh My Zsh or Zsh plugins, nor
 explicitly install Zsh. An OS-provided or previously installed Zsh is left alone.
 The existing email/domain and OS exclusions also apply to Fish helpers.
 
+On CachyOS, interactive Fish shells also load the distribution's own settings
+(`fastfetch` greeting, `eza` aliases, `update`, command-finished notifications).
+They load first, so these dotfiles win where both define something. To turn off
+the greeting, define an empty `fish_greeting` function.
+
 Both shells use `~/.config/starship.toml` for the prompt. Zsh still uses Oh My
 Zsh for its plugins, but no longer loads Agnoster. Fish uses its built-in
 autosuggestions, highlighting, completion, and history, without a plugin manager.

@@ -132,7 +132,8 @@ class YoctoClangdTests(unittest.TestCase):
         self.assertEqual(self.resolve(source)["state"], "stale")
         self.assertEqual(self.status()["recipes"]["bmcweb"]["state"], "stale")
         self.index("bmcweb")
-        self.assertFalse(stale_shard.exists())
+        self.assertFalse((Path(self.resolve(source)["database_dir"]) /
+                          ".cache/clangd/index" / stale_shard.name).exists())
         self.assertIn("-DREBUILT", self.read_scope(self.resolve(source))[0]["arguments"])
         outside = self.root / "external checkout" / "bmcweb"
         file = write(outside / "lib" / "edit.cpp")
@@ -165,6 +166,9 @@ class YoctoClangdTests(unittest.TestCase):
         other.rename(kept)
         other_entries[0]["file"] = str(kept)
         write(other_db, json.dumps(other_entries))
+        removed_file = write(source.with_name("removed.cpp"))
+        entries.append(dict(entries[0], file=str(removed_file)))
+        write(db, json.dumps(entries))
         self.index("bmcweb", "phosphor-logging")
         previous = Path(self.resolve(source)["database_dir"]) / ".cache/clangd/index"
         suffix = ".12345678ABCDEF01.idx"
@@ -172,6 +176,8 @@ class YoctoClangdTests(unittest.TestCase):
         stable = write(previous / (kept.name + suffix), "reused")
         inode = stable.stat().st_ino
         header = write(previous / ("header.h" + suffix), "header")
+        write(previous / (removed_file.name + suffix), "removed")
+        write(previous / ("added.cpp" + suffix), "existing shard from a different context")
         write(previous / "temporary.idx", "not a shard")
         (previous / ("evil.cpp" + suffix)).symlink_to(stable)
 
@@ -181,6 +187,8 @@ class YoctoClangdTests(unittest.TestCase):
         self.assertEqual(self.resolve(source)["state"], "ok")
         self.assertEqual(self.status()["recipes"]["bmcweb"]["state"], "indexed")
         entries[0]["arguments"].insert(1, "-DNEW_FLAGS")
+        new_file = write(source.with_name("added.cpp"))
+        entries[1] = dict(entries[0], file=str(new_file))
         write(db, json.dumps(entries))
         self.index("bmcweb")
         current = Path(self.resolve(source)["database_dir"]) / ".cache/clangd/index"
@@ -316,7 +324,7 @@ Path(a.o).write_text(json.dumps(entries))
         self.run_tool("index", obj, "--kernel")
         current = Path(self.resolve(source)["database_dir"])
         self.assertNotEqual(str(current), previous)
-        self.assertEqual(list(current.parent.glob(".kernel-*")), [current])
+        self.assertEqual(set(current.parent.glob(".kernel-*")), {Path(previous), current})
 
 
 if __name__ == "__main__":

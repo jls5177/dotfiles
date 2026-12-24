@@ -391,7 +391,7 @@ def sync_directory(path):
 
 
 def clean_generations(cache, scope):
-    # Only the writer collects interrupted runs or retired generations.
+    # Keep the active generation available for any clients using it during publication.
     active = cache / scope
     name = os.readlink(active) if active.is_symlink() else None
     for path in children(cache):
@@ -797,7 +797,6 @@ def write_scope(cache, scope, build, names, work, layout=None):
                         "recipes": recipes, "failures": remembered_failures,
                         "kernel": kernel, "files": count})
             publish()
-            clean_generations(cache, scope)
         return result, failures
 
 

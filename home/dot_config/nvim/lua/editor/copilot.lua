@@ -1,9 +1,17 @@
 local state = require("editor.state")
-local real = require("editor.paths").real
+local paths = require("editor.paths")
 local M = {}
 local file = state.dir .. "/copilot-mode"
 local next_mode = { off = "manual", manual = "inline", inline = "off" }
 local requested = {}
+local private_dirs = { ".ssh", ".gnupg", ".kube", ".aws", ".azure", "vault", ".vault", "chezmoi" }
+local private_names = {
+  ".git-credentials", ".npmrc", ".pypirc", ".pgpass", ".my.cnf", "rclone.conf", "shadow", "shadow-",
+  "gshadow", "gshadow-", "master.passwd", "master.passwd-", "fish_history", ".bash_history", ".zsh_history",
+  ".sh_history", ".history", ".python_history", ".psql_history", ".lesshst", ".node_repl_history",
+}
+local private_ext = { age = true, pem = true, key = true, p12 = true, pfx = true, jks = true, kdbx = true,
+  gpg = true, asc = true, tfvars = true, tfstate = true }
 
 function M.mode()
   local mode = vim.trim(state.read(file) or "")
@@ -13,22 +21,56 @@ end
 local function secret(path)
   path = path:lower()
   local name = vim.fs.basename(path)
-  return name:match("^%.env") or name:match("%.age$") or name:match("%.pem$") or name:match("%.key$")
-    or name:match("^%.?credentials") or name:match("^%.?netrc") or name:find("vault", 1, true)
-    or path:find("/.ssh/", 1, true) or path:match("/%.?vault[^/]*/")
-    or path:match("^/run/") or path:match("^/var/run/") or path:match("^/private/var/run/")
-    or path:match("^/dev/shm/")
+  if vim.tbl_contains(private_names, name) or private_ext[name:match("%.([^.]+)$")]
+    or name:match("^id_") and not name:match("%.pub$")
+    or name:match("^%.env") or name:match("%.env$") or name:find(".env.", 1, true)
+    or name:match("%.tfstate%.") or name:match("%.tfvars%.")
+    or name:match("^%.?credentials") or name:match("^%.?netrc") or name:match("^%.?vault")
+    or name:match("%f[%w]secrets?%f[%W]") or name:match("%f[%w]passw[do][^._-]*%f[%W]")
+    or name:match("^%.?age[-_.]identity") or name:match("^%.?[^/]*_history$")
+    or path:match("/%.docker/config%.json$") or path:match("/gh/hosts%.yml$")
+    or path:match("/age/keys%.txt$") or path:match("/sourcegraph/editor%.json$")
+    or path:match("^/run/") or path:match("^/var/run/") or path:match("^/private/var/run/") or path:match("^/dev/shm/")
+  then
+    return true
+  end
+  for _, dir in ipairs(private_dirs) do
+    if path:find("/" .. dir .. "/", 1, true) then
+      return true
+    end
+  end
+  for dir in path:gmatch("/([^/]+)/") do
+    if dir:match("^%.?vault[-_.]") or dir:match("%f[%w]secrets?%f[%W]") then
+      return true
+    end
+  end
+  return false
+end
+
+local function project(buf)
+  local path = paths.real(vim.api.nvim_buf_get_name(buf))
+  if vim.fs.root(path, ".git") then
+    return true
+  end
+  for dir in vim.fs.parents(path) do
+    if #paths.builds(dir) > 0 or (paths.isdir(dir .. "/conf")
+      and (paths.isdir(dir .. "/tmp") or paths.isdir(dir .. "/workspace")))
+    then
+      return true
+    end
+  end
+  return false
 end
 
 function M.allowed(buf)
   local path = vim.api.nvim_buf_get_name(buf)
   return vim.bo[buf].buftype == "" and vim.bo[buf].buflisted and path ~= ""
-    and not secret(path) and not secret(real(path)) and not require("editor.sg_client").is_config(path)
+    and not secret(path) and not secret(paths.real(path)) and not require("editor.sg_client").is_config(path)
 end
 
 function M.should_attach(buf)
   local mode = M.mode()
-  return M.allowed(buf) and (mode == "inline" or (mode == "manual" and requested[buf] == true))
+  return M.allowed(buf) and ((mode == "inline" and project(buf)) or (mode == "manual" and requested[buf] == true))
 end
 
 function M.guard()
@@ -49,7 +91,7 @@ function M.guard()
           group = autocmd.group,
           desc = autocmd.desc,
           callback = function(event)
-            if M.mode() == "inline" and M.allowed(event.buf) then
+            if M.mode() == "inline" and M.should_attach(event.buf) then
               callback(event)
             end
           end,
@@ -118,7 +160,7 @@ end
 function M.enter(buf)
   local mode = M.mode()
   vim.b[buf].copilot_suggestion_auto_trigger = mode == "inline"
-  if mode == "inline" and M.allowed(buf) then
+  if mode == "inline" and M.should_attach(buf) then
     require("lazy").load({ plugins = { "copilot.lua" } })
     require("copilot.client").buf_attach(false, buf)
   elseif not M.allowed(buf) and package.loaded["copilot.client"] then

@@ -1,12 +1,29 @@
 local M = {}
-local real = require("editor.paths").real
+local paths = require("editor.paths")
 
 function M.path(path)
   if path == "" then
     return false
   end
-  local canonical = real(path) .. "/"
-  return canonical:find("/tmp/work/", 1, true) ~= nil or canonical:find("/tmp/work-shared/", 1, true) ~= nil
+  local info = require("editor.yocto").resolve(path)
+  if info.build and type(info.protected) == "boolean" then
+    return info.protected
+  end
+  local canonical = paths.real(path)
+  for build in vim.fs.parents(canonical) do
+    if paths.isdir(build .. "/conf") then
+      local parts = vim.split(canonical:sub(#build + 2), "/", { plain = true })
+      local tmp
+      for i = 1, math.min(#parts, 6) do
+        local part = parts[i]
+        if tmp and (part == "work" or part == "work-shared") then
+          return true
+        end
+        tmp = tmp or part == "tmp" or part:match("^tmp[-_.]")
+      end
+    end
+  end
+  return false
 end
 
 function M.check(edit)

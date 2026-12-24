@@ -1,5 +1,7 @@
 local M = {}
 local notified, indexing = {}, {}
+local leases, restarts = {}, {}
+local leaving = false
 local clangd
 
 local function executable()
@@ -82,8 +84,62 @@ local function command(config, info, binary)
   return cmd
 end
 
+local function lease(database)
+  if not database then
+    return function() end
+  end
+  local path = database .. "/.lease-" .. vim.uv.os_getpid()
+  if not leases[path] then
+    local fd = vim.uv.fs_open(path, "w", 384)
+    if not fd then
+      local key = "lease:" .. database
+      if not notified[key] then
+        notified[key] = true
+        vim.notify("Yocto clangd: could not lease the index; try reopening the buffer", vim.log.levels.WARN)
+      end
+      return
+    end
+    vim.uv.fs_close(fd)
+    leases[path] = 0
+  end
+  leases[path] = leases[path] + 1
+  return function()
+    if not leases[path] then
+      return
+    end
+    leases[path] = leases[path] - 1
+    if leases[path] == 0 then
+      leases[path] = nil
+      vim.uv.fs_unlink(path)
+    end
+  end
+end
+
+local function restart(key, buffers)
+  local now = vim.uv.now()
+  local history = restarts[key] or { times = {} }
+  history.times = vim.tbl_filter(function(when) return now - when < 600000 end, history.times)
+  restarts[key] = history
+  if #history.times >= 3 then
+    if not history.warned then
+      history.warned = true
+      vim.notify("clangd restart limit reached (3 in 10 minutes); not restarting", vim.log.levels.WARN)
+    end
+    return
+  end
+  history.warned = false
+  history.times[#history.times + 1] = now
+  vim.schedule(function()
+    if not leaving then
+      for _, buffer in ipairs(buffers) do
+        M.attach(buffer)
+      end
+    end
+  end)
+end
+
 function M.attach(buf, resolved)
-  if not clangd or not vim.api.nvim_buf_is_loaded(buf) or vim.bo[buf].buftype ~= ""
+  if leaving or not clangd or not vim.api.nvim_buf_is_loaded(buf) or vim.bo[buf].buftype ~= ""
     or not vim.tbl_contains(clangd.filetypes, vim.bo[buf].filetype)
   then
     return
@@ -133,20 +189,51 @@ function M.attach(buf, resolved)
   config._yocto_database = info.database_dir
   config._yocto_build = info.build
   config._yocto_scope = info.scope
-  vim.lsp.start(config, {
+  local function reusable(client, candidate)
+    if client.name ~= candidate.name or client:is_stopped() then
+      return false
+    end
+    if candidate._yocto_database or client.config._yocto_database then
+      return candidate._yocto_database == client.config._yocto_database
+        and candidate._yocto_build == client.config._yocto_build
+        and candidate._yocto_scope == client.config._yocto_scope
+    end
+    return candidate.root_dir == client.config.root_dir
+  end
+  local existing
+  for _, client in ipairs(vim.lsp.get_clients({ name = "clangd", _uninitialized = true })) do
+    if reusable(client, config) then
+      existing = client.id
+      break
+    end
+  end
+  local release
+  if not existing then
+    release = lease(info.database_dir)
+    if not release then
+      return
+    end
+    local upstream = config.on_exit
+    config.on_exit = function(code, signal, id)
+      release()
+      local client = vim.lsp.get_client_by_id(id)
+      if not leaving and client and not client._is_stopping and (code ~= 0 or signal ~= 0)
+        and next(client.attached_buffers)
+      then
+        restart(info.database_dir or config.root_dir or "<standalone>", vim.tbl_keys(client.attached_buffers))
+      end
+      for _, callback in ipairs(type(upstream) == "function" and { upstream } or upstream or {}) do
+        callback(code, signal, id)
+      end
+    end
+  end
+  local id = vim.lsp.start(config, {
     bufnr = buf,
-    reuse_client = function(client, candidate)
-      if client.name ~= candidate.name or client:is_stopped() then
-        return false
-      end
-      if candidate._yocto_database or client.config._yocto_database then
-        return candidate._yocto_database == client.config._yocto_database
-          and candidate._yocto_build == client.config._yocto_build
-          and candidate._yocto_scope == client.config._yocto_scope
-      end
-      return candidate.root_dir == client.config.root_dir
-    end,
+    reuse_client = function(client) return client.id == existing end,
   })
+  if not id and release then
+    release()
+  end
   for attached in pairs(migrate) do
     local next_info = M.resolve(vim.api.nvim_buf_get_name(attached))
     if attached ~= buf and next_info.database_dir == info.database_dir then
@@ -158,8 +245,27 @@ end
 function M.setup(server, opts)
   vim.lsp.config(server, opts)
   clangd = vim.lsp.config[server]
+  local group = vim.api.nvim_create_augroup("DotfilesClangd", { clear = true })
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      leaving = true
+      for _, client in ipairs(vim.lsp.get_clients({ name = "clangd", _uninitialized = true })) do
+        client:stop(true)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("VimLeave", {
+    group = group,
+    callback = function()
+      for path in pairs(leases) do
+        vim.uv.fs_unlink(path)
+      end
+      leases = {}
+    end,
+  })
   vim.api.nvim_create_autocmd("FileType", {
-    group = vim.api.nvim_create_augroup("DotfilesClangd", { clear = true }),
+    group = group,
     pattern = clangd.filetypes,
     callback = function(event)
       M.attach(event.buf)

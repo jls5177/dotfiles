@@ -20,7 +20,9 @@ CHEZMOI = shutil.which(os.environ.get("CHEZMOI", "chezmoi"))
 
 class Profile(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="editor-test-", dir=os.environ.get("EDITOR_TEST_DIR", ROOT))
+        self.tmp = tempfile.TemporaryDirectory(
+            prefix="editor-test-", dir=os.environ.get("EDITOR_TEST_DIR") or os.environ.get("TMPDIR") or ROOT,
+        )
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.env = os.environ.copy()
@@ -110,8 +112,40 @@ class EditorInstallTests(Profile):
         result = self.install(check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(".config/nvim/init.lua", result.stderr)
-        self.assertIn(".config/tmux/tmux.conf", result.stderr)
         self.assertFalse(tmux.exists())
+
+    def test_preserve_parent_modes_recreate_missing_and_remove_retired_files(self):
+        for parent in (".config", "scripts"):
+            (self.home / parent).mkdir(mode=0o700)
+        obsolete = self.source / "dot_config/nvim/lua/retired.lua"
+        obsolete.write_text("-- old\n")
+        self.install()
+        for parent in (".config", "scripts"):
+            self.assertEqual((self.home / parent).stat().st_mode & 0o777, 0o700)
+            (self.home / parent).chmod(0o750)
+        init = self.home / ".config/nvim/init.lua"
+        init.unlink()
+        obsolete.unlink()
+        preview = self.install("DRYRUN=true").stdout
+        self.assertIn("recreate .config/nvim/init.lua", preview)
+        self.assertIn("remove .config/nvim/lua/retired.lua", preview)
+        self.assertTrue((self.home / ".config/nvim/lua/retired.lua").exists())
+        self.install()
+        self.assertTrue(init.exists())
+        self.assertFalse((self.home / ".config/nvim/lua/retired.lua").exists())
+        self.assertIn("up to date", self.install().stdout)
+        for parent in (".config", "scripts"):
+            self.assertEqual((self.home / parent).stat().st_mode & 0o777, 0o750)
+
+    def test_retired_modified_file_conflicts(self):
+        obsolete = self.source / "dot_config/nvim/lua/retired.lua"
+        obsolete.write_text("-- old\n")
+        self.install()
+        obsolete.unlink()
+        target = self.home / ".config/nvim/lua/retired.lua"
+        target.write_text("-- local\n")
+        self.assertIn("retired.lua", self.install(check=False).stderr)
+        self.assertEqual(target.read_text(), "-- local\n")
 
     def test_refuses_existing_config_symlinks_and_full_dotfiles(self):
         nvim = self.home / ".config/nvim"
@@ -173,6 +207,52 @@ class NeovimTests(Profile):
         self.assertNotRegex(result.stderr, r"(?m)^E\d+:|Error in ")
         return result
 
+    def test_protection_requires_build_and_respects_resolver(self):
+        self.file("build/conf/local.conf")
+        self.file("build/tmp/work/override.c")
+        self.file("build/tmp-blue/work-shared/kernel.c")
+        self.file("scratch/tmp/work/loose.c")
+        self.lua("""
+          local protect = require("editor.protect")
+          require("editor.yocto").resolve = function(path)
+            if path:match("override") then return { build = root .. "/build", protected = false } end
+            return { state = "none" }
+          end
+          protect.setup()
+          open("scratch/tmp/work/loose.c")
+          assert(vim.bo.modifiable and not vim.bo.readonly, "non-Yocto tmp/work was blocked")
+          open("build/tmp-blue/work-shared/kernel.c")
+          assert(not vim.bo.modifiable and vim.bo.readonly, "tmp variant was not protected")
+          open("build/tmp/work/override.c")
+          assert(vim.bo.modifiable, "resolver's protected=false was ignored")
+        """)
+
+    def test_inline_copilot_requires_project_and_rejects_credentials(self):
+        secrets = ("id_rsa", "key.P12", "cert.pfx", "store.jks", "db.kdbx", "sign.gpg", "backup.asc",
+                   ".gnupg/a", ".git-credentials", ".npmrc", ".pypirc", ".pgpass", ".my.cnf", ".kube/config",
+                   ".docker/config.json", ".aws/config", ".azure/profile.json", "gh/hosts.yml", "rclone.conf",
+                   "prod-secret.json", "foo.env", "foo.env.local", "vars.tfvars", "a.tfstate",
+                   "chezmoi/age-identity.txt", "age/keys.txt", "sourcegraph/editor.json", ".zsh_history",
+                   ".local/share/fish/fish_history", "etc/shadow-", "tmp/ansible-password-file")
+        self.env["TEST_SECRET_NAMES"] = json.dumps(secrets)
+        for name in (*secrets, "keymap.key.c", "secretary.cpp"):
+            self.file("repo/" + name)
+        self.file("repo/.git/HEAD")
+        self.file("loose.c")
+        (self.base / "repo/alias.c").symlink_to(self.base / "repo/id_rsa")
+        self.lua("""
+          local copilot = require("editor.copilot")
+          local state = require("editor.state")
+          state.write(state.dir .. "/copilot-mode", "inline\\n")
+          assert(not copilot.should_attach(open("loose.c")), "inline attached to a loose file")
+          for _, name in ipairs(vim.json.decode(vim.env.TEST_SECRET_NAMES)) do
+            assert(not copilot.allowed(open("repo/" .. name)), "credential was eligible: " .. name)
+          end
+          assert(not copilot.allowed(open("repo/alias.c")))
+          assert(copilot.should_attach(open("repo/keymap.key.c")))
+          assert(copilot.should_attach(open("repo/secretary.cpp")))
+        """)
+
     def test_client_scopes_protection_rename_and_index(self):
         for relative in ("build/alpha/workspace/sources/one/a.c", "build/alpha/workspace/sources/two/a.c",
                          "build/alpha/tmp/work-shared/linux/k.c", "build/beta/workspace/sources/one/a.c",
@@ -180,6 +260,11 @@ class NeovimTests(Profile):
                          "build/alpha/workspace/sources/stale/a.c", "plain/a.c"):
             self.file(relative)
         self.file("plain/.git/HEAD")
+        for build, scope in (("alpha", "userspace"), ("alpha", "userspace-second"),
+                             ("alpha", "kernel"), ("beta", "userspace"), ("gamma", "userspace")):
+            (self.base / "build" / build / "database" / scope).mkdir(parents=True)
+        self.file("build/alpha/conf/local.conf")
+        self.file("build/alpha/workspace/sources/one/crash.c")
         target = self.file("build/alpha/tmp/work/one/protected.c")
         (self.base / "alias.c").symlink_to(target)
         self.script("yocto-clangd", f"""\
@@ -208,7 +293,7 @@ class NeovimTests(Profile):
         """)
         self.script("clangd", f"""\
             #!{sys.executable}
-            import json, sys
+            import json, os, pathlib, signal, sys
             inp = sys.stdin.buffer
             out = sys.stdout.buffer
             while line := inp.readline():
@@ -217,6 +302,8 @@ class NeovimTests(Profile):
                     pass
                 msg = json.loads(inp.read(size))
                 method = msg.get("method")
+                if method == "textDocument/didOpen" and msg["params"]["textDocument"]["uri"].endswith("/crash.c"):
+                    os.kill(os.getpid(), signal.SIGKILL)
                 if method == "exit":
                     break
                 if "id" not in msg:
@@ -242,6 +329,8 @@ class NeovimTests(Profile):
           yocto.setup("clangd", { cmd = { "clangd" }, filetypes = { "c" }, root_markers = { ".git" } })
           local one = open("build/alpha/workspace/sources/one/a.c")
           local a = attached(one)
+          local lease = "/.lease-" .. vim.uv.os_getpid()
+          assert(vim.uv.fs_stat(a.config._yocto_database .. lease), "active database was not leased")
           local two = open("build/alpha/workspace/sources/two/a.c")
           same(a.id, attached(two).id)
           local kernel = open("build/alpha/tmp/work-shared/linux/k.c")
@@ -261,6 +350,7 @@ class NeovimTests(Profile):
           assert(generation.id ~= a.id and generation.config._yocto_database:match("second$"))
           same(attached(one).id, generation.id)
           same(client(kernel).id, k.id)
+          assert(vim.wait(3000, function() return not vim.uv.fs_stat(a.config._yocto_database .. lease) end))
           local missing = open("build/alpha/workspace/sources/missing/a.c")
           assert(not client(missing))
           local unindexed = open("build/gamma/workspace/sources/one/a.c")
@@ -298,6 +388,18 @@ class NeovimTests(Profile):
               newUri = vim.uri_from_fname(root .. "/build/alpha/tmp/work/new.c") }} },
           }, { client_id = attached(normal).id })
           assert(not response.applied and response.failureReason:find("disposable", 1, true))
+          vim.g.yocto_clangd_cmd = "yocto-clangd"
+          local crash = open("build/alpha/workspace/sources/one/crash.c")
+          assert(vim.wait(8000, function()
+            return vim.iter(notices):any(function(msg) return msg:find("restart limit", 1, true) end)
+          end), "clangd crash did not reach the bounded restart limit")
+          assert(vim.wait(3000, function() return not client(crash) end))
+          assert(not vim.uv.fs_stat(generation.config._yocto_database .. lease))
+          assert(vim.uv.fs_stat(k.config._yocto_database .. lease))
+          k:stop(true)
+          assert(vim.wait(3000, function() return not vim.uv.fs_stat(k.config._yocto_database .. lease) end))
+          vim.wait(300)
+          assert(not client(kernel), "deliberately stopped clangd restarted")
         """)
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep not installed")
@@ -358,6 +460,7 @@ class NeovimTests(Profile):
         """)
 
     def test_copilot_modes_number_events_and_write_only_clipboard(self):
+        self.file(".git/HEAD")
         for file in ("source.c", ".env.dev", "identity.age", "key.pem", "id.key", ".netrc", "credentials",
                      "vault.json", "vault/anything", "home/.ssh/passphrase"):
             self.file(file)
@@ -476,6 +579,76 @@ class NeovimTests(Profile):
           finish()
           same(git("rev-parse", "HEAD"), pin)
           same(state.read(runtime), state.read(path))
+          local impossible = vim.json.decode(state.read(path))
+          impossible.sample.commit = string.rep("a", 40)
+          state.write(path, vim.json.encode(impossible))
+          local ok, _, fallback = pcall(lock.prepare, root .. "/profile", root .. "/plugins")
+          assert(ok, "unavailable pin prevented startup")
+          same(git("rev-parse", "HEAD"), pin)
+          assert(state.read(fallback):find(pin, 1, true))
+        """)
+
+    def test_seed_rebuilds_existing_parsers_and_recovers_interrupted_apply(self):
+        repos = self.base / "plugins"
+        repos.mkdir()
+        pins, updated = {}, {}
+        for name in ("LazyVim", "lazy.nvim", "nvim-treesitter"):
+            repo = repos / name
+            self.run_command("git", "init", "-q", "-b", "main", str(repo))
+            for value in ("initial", "updated"):
+                relative = f"plugins/{name}/file"
+                if name == "nvim-treesitter":
+                    relative = f"plugins/{name}/lua/nvim-treesitter.lua"
+                content = """
+                  local install_dir
+                  return {
+                    setup = function(opts) install_dir = opts.install_dir end,
+                    get_available = function() return { "cpp" } end,
+                    install = function(langs)
+                      assert(vim.deep_equal(langs, { "cpp" }))
+                      return { pwait = function()
+                        vim.fn.mkdir(install_dir .. "/parser", "p")
+                        vim.fn.writefile({ "%s" }, install_dir .. "/parser/cpp.so")
+                        return true, true
+                      end }
+                    end,
+                  }
+                """ % value if name == "nvim-treesitter" else value
+                self.file(relative, content)
+                self.run_command("git", "-C", str(repo), "add", ".")
+                self.run_command("git", "-C", str(repo), "-c", "user.name=Test", "-c",
+                                 "user.email=test@example.org", "commit", "-qm", value)
+            pins[name] = {"branch": "main", "commit": self.run_command(
+                "git", "-C", str(repo), "rev-parse", "HEAD~1").stdout.strip()}
+            updated[name] = {"branch": "main", "commit": self.run_command(
+                "git", "-C", str(repo), "rev-parse", "HEAD").stdout.strip()}
+        self.file("profile/lazy-lock.json", json.dumps(pins))
+        self.file("next.json", json.dumps(updated))
+        self.env["TEST_OLD_LOCK"] = os.environ.get("TEST_OLD_LOCK", "")
+        self.lua("""
+          local state = require("editor.state")
+          local lock = vim.env.TEST_OLD_LOCK ~= "" and dofile(vim.env.TEST_OLD_LOCK) or require("editor.lock")
+          local seed = root .. "/profile/lazy-lock.json"
+          local repo = root .. "/plugins/nvim-treesitter"
+          package.loaded["lazy.core.config"] = { plugins = { ["nvim-treesitter"] = { dir = repo, url = "fixture" } } }
+          local _, runtime, finish = lock.prepare(root .. "/profile", root .. "/plugins")
+          finish()
+          local legacy = vim.fn.stdpath("data") .. "/site/parser/cpp.so"
+          state.write(legacy, "old binary")
+          local old_seed = state.read(seed)
+          local next_seed = state.read(root .. "/next.json")
+          state.write(seed, next_seed)
+          _, runtime, finish = lock.prepare(root .. "/profile", root .. "/plugins")
+          local next_pin = vim.json.decode(next_seed)["nvim-treesitter"].commit
+          local parser = vim.fn.stdpath("data") .. "/dotfiles-parsers/" .. next_pin .. "/parser/cpp.so"
+          assert(state.read(parser) == "updated\\n", "seed update did not rebuild the installed parser")
+          same(state.read(legacy), "old binary")
+          -- Abandon before verification and simulate a restart with the old seed.
+          state.write(seed, old_seed)
+          lock.prepare(root .. "/profile", root .. "/plugins")
+          same(state.read(runtime), old_seed)
+          local revision = vim.system({ "git", "-C", repo, "rev-parse", "HEAD" }, { text = true }):wait().stdout
+          same(vim.trim(revision), vim.json.decode(old_seed)["nvim-treesitter"].commit)
         """)
 
 

@@ -24,8 +24,27 @@ return {
   { "folke/snacks.nvim", keys = { { "<leader>e", false } } },
   {
     "nvim-treesitter/nvim-treesitter",
+    build = function()
+      if vim.env.DOTFILES_NVIM_CHECK == "1" then
+        return
+      end
+      local treesitter = require("nvim-treesitter")
+      treesitter.setup({ install_dir = require("editor.lock").parser_dir(vim.fn.stdpath("data") .. "/lazy", true) })
+      if #treesitter.get_installed("parsers") == 0 then
+        return
+      end
+      local task = treesitter.update(nil, { summary = true })
+      local finished, installed = task:pwait(240000)
+      if not finished or installed ~= true then
+        task:close()
+        error("Tree-sitter update did not finish")
+      end
+    end,
     opts = function(_, opts)
       opts.install_dir = require("editor.lock").parser_dir(vim.fn.stdpath("data") .. "/lazy", true)
+      if vim.env.DOTFILES_NVIM_CHECK == "1" then
+        opts.ensure_installed = {}
+      end
     end,
   },
   { "mason-org/mason.nvim", enabled = false },

@@ -32,7 +32,7 @@ def isolated(profile):
     for key in ("NVIM_APPNAME", "NVIM", "VIM", "VIMRUNTIME", "VIMINIT", "EXINIT", "GIT_DIR", "GIT_WORK_TREE"):
         env.pop(key, None)
     env.update(XDG_CONFIG_DIRS=str(profile / "config"), XDG_DATA_DIRS=str(profile / "data"),
-               GIT_TERMINAL_PROMPT="0", PYTHONDONTWRITEBYTECODE="1")
+               GIT_TERMINAL_PROMPT="0", PYTHONDONTWRITEBYTECODE="1", DOTFILES_NVIM_CHECK="1")
     return env, config / "lazy-lock.json"
 
 

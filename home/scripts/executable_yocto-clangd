@@ -346,6 +346,7 @@ def kernel_choices(checkout, logical, every, home=None):
     """
     builds = list(dict.fromkeys(([home] if home else []) + workspace_builds(logical) + workspace_builds(checkout)))
     version = kernel_version(checkout)
+    active = devtool_workdir(checkout)
     layouts = []
     for build in builds:
         # Stable updates keep the same configuration and headers, so compare only the first two numbers.
@@ -353,7 +354,7 @@ def kernel_choices(checkout, logical, every, home=None):
         for layout in kernel_layout(build):
             if (built_version(layout[2]) or ())[:2] == version[:2]:
                 trees.setdefault(layout[3], []).append(layout)
-        layouts += [(build, best_kernel(group, version, devtool_workdir(checkout))) for group in trees.values()]
+        layouts += [(build, best_kernel(group, version, active)) for group in trees.values()]
     try:
         remotes = (checkout / ".git/config").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -362,6 +363,8 @@ def kernel_choices(checkout, logical, every, home=None):
     related = {str(layout[2]) for build, layout in layouts
                if build == home or layout[3].resolve() == checkout
                or re.search(rf"= {re.escape(str(layout[3]))}/?$", remotes, re.M)}
+    # Better still is the one devtool last built it in.
+    related = {str(layout[2]) for _, layout in layouts if layout[1].resolve() == active} or related
     choices = [{"build": str(build), "object": str(layout[2]), "recipe": layout[0],
                 "kernel": dotted(built_version(layout[2]))} for build, layout in layouts
                if every or not related or str(layout[2]) in related]
@@ -1305,11 +1308,16 @@ def index(args):
         requested = absolute(args.build).resolve()
         matching = ([item for item in layouts if under(requested, item[2])]
                     or [item for item in layouts if under(requested, item[3])] or layouts)
+        active = devtool_workdir(source) if source else None
+        if source:
+            fitting = [item for item in matching
+                       if (built_version(item[2]) or ())[:2] == kernel_version(source)[:2]]
+            matching = [item for item in fitting if item[1].resolve() == active] or fitting or matching
         if len({item[3] for item in matching}) != 1:
             raise Problem("multiple kernel builds found; pass one object directory as BUILD: "
                           + ", ".join(str(item[2]) for item in matching))
         # Object directories of earlier versions stay behind when a kernel recipe is updated.
-        layout = best_kernel(matching, kernel_version(source or matching[0][3]))
+        layout = best_kernel(matching, kernel_version(source or matching[0][3]), active)
         built = built_version(layout[2]) if source else None
         if source and (built or ())[:2] != kernel_version(source)[:2]:
             raise Problem(f"the build has Linux {dotted(built or ('unknown',))}, "

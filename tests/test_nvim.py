@@ -317,7 +317,8 @@ class NeovimTests(Profile):
                 if "--choices" in args or not any('"index"' in call for call in open(root / "calls")):
                     info.update(state="missing", build=None, database_dir=None, reason="not indexed", choices=[
                         {{"build": "/b/one", "object": "/b/one/obj", "kernel": "6.1.51", "recipe": "linux-demo"}},
-                        {{"build": "/b/two", "object": "/b/two/obj", "kernel": "6.1.99", "recipe": "linux-demo"}}])
+                        {{"build": "/b/two", "object": "/b/two/obj", "kernel": "6.1.99", "recipe": "linux-demo"}},
+                        {{"build": "/b/two", "object": "/b/two/other", "kernel": "6.1.99", "recipe": "linux-demo"}}])
             print(json.dumps(info))
         """)
         self.script("clangd", f"""\
@@ -366,7 +367,8 @@ class NeovimTests(Profile):
           assert(vim.wait(5000, function() return client(buf) end), vim.inspect(notices))
           assert(vim.wait(5000, function() return notices[#notices] == "Index finished" end), vim.inspect(notices))
           same({ shown[#shown].id, shown[#shown].timeout }, { id, 3000 })
-          same(labels, { "one  (Linux 6.1.51, linux-demo)", "two  (Linux 6.1.99, linux-demo)" })
+          same(labels, { "one  (Linux 6.1.51, linux-demo)", "two  (Linux 6.1.99, linux-demo)  /b/two/obj",
+            "two  (Linux 6.1.99, linux-demo)  /b/two/other" })
           local index = vim.tbl_filter(function(call) return call[1] == "index" end, calls())
           same(index, { { "index", "/b/two/obj", "--kernel", "--source", root .. "/ws/linux", "--json" } })
           assert(client(buf).id ~= first and client(built).id == first, "the two kernels shared or replaced a clangd")
@@ -407,6 +409,17 @@ class NeovimTests(Profile):
           states.b = "ok"
           yocto.attach(vim.api.nvim_get_current_buf())
           same(hidden, { shown[#shown].id })
+
+          -- A kernel has one index, so choosing another recipe for it replaces the message.
+          local recipe = "linux-a"
+          yocto.resolve = function()
+            return { state = "missing", build = root, scope = "kernel", recipe = recipe, source = root .. "/ws/linux" }
+          end
+          yocto.attach(open("ws/linux/k1.c"))
+          first_id = shown[#shown].id
+          recipe = "linux-b"
+          yocto.attach(open("ws/linux/k2.c"))
+          same(shown[#shown].id, first_id)
         """)
 
     def test_client_scopes_protection_rename_and_index(self):

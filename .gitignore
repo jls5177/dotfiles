@@ -1,2 +1,3 @@
 .vscode/
 /home/.rekey.*/
+__pycache__/

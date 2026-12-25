@@ -331,10 +331,18 @@ function M.index(buf, choose)
   end
   local info = M.resolve(vim.api.nvim_buf_get_name(buf), choose)
   if #(info.choices or {}) > 0 then
+    local function label(choice)
+      return vim.fs.basename(choice.build) .. "  (Linux " .. choice.kernel .. ", " .. choice.recipe .. ")"
+    end
+    local count = {}
+    for _, choice in ipairs(info.choices) do
+      count[label(choice)] = (count[label(choice)] or 0) + 1
+    end
     vim.ui.select(info.choices, {
       prompt = "Build to take the kernel settings from",
       format_item = function(choice)
-        return vim.fs.basename(choice.build) .. "  (Linux " .. choice.kernel .. ", " .. choice.recipe .. ")"
+        -- One build can hold several kernels that differ only in where they were built.
+        return label(choice) .. (count[label(choice)] > 1 and "  " .. choice.object or "")
       end,
     }, function(choice)
       if choice then

@@ -1306,8 +1306,8 @@ def index(args):
         if not layouts:
             raise Problem("no built kernel object directory with .config and a compile command generator")
         requested = absolute(args.build).resolve()
-        matching = ([item for item in layouts if under(requested, item[2])]
-                    or [item for item in layouts if under(requested, item[3])] or layouts)
+        matching = ([item for item in layouts if under(requested, item[2].resolve())]
+                    or [item for item in layouts if under(requested, item[3].resolve())] or layouts)
         active = devtool_workdir(source) if source else None
         if source:
             fitting = [item for item in matching

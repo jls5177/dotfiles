@@ -24,7 +24,7 @@ SAFE_LUA = re.compile(r"(?:[a-z0-9_-]+/)*[a-z0-9_-]+\.lua\Z")
 # covers $EDITOR and Git.
 VIM = b"""#!/bin/sh
 # Installed by `make editor`: vim opens Neovim. /usr/bin/vim is unchanged.
-command -v nvim >/dev/null 2>&1 && exec nvim "$@"
+nvim=$(command -v nvim) && ! [ "$nvim" -ef "$0" ] && exec "$nvim" "$@"
 exec /usr/bin/vim "$@"
 """
 

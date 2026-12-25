@@ -515,12 +515,43 @@ Path(a.o).write_text(json.dumps(entries))
                          ("ok", str(checkout / "drivers/demo.c"), str(old)))
         self.assertEqual(self.resolve(source)["state"], "ok", "the two indexes replaced each other")
 
+        # A compatible version is better than a newer build of another one.
+        write(new / "include/config/kernel.release", "6.18.1-new\n")
+        os.utime(old / ".config", (500_000_000, 500_000_000))
+        self.assertEqual(self.resolve(source)["index_command"][2], str(old))
+        write(new / "include/config/kernel.release", "6.1.193-new\n")
+
+        # A second tree of the same build, as with multiconfig, does not compete with the first.
+        other = self.build / "tmp-b"
+        shutil.copytree(self.build / "tmp", other, symlinks=True)
+        workdir = other / old.parent.relative_to(self.build / "tmp")
+        write(workdir / old.name / "include/config/kernel.release", "6.1.51-b\n")
+        (checkout / "oe-workdir").symlink_to(workdir)
+        self.run_tool("index", workdir / old.name, "--kernel", "--source", checkout)
+        r = self.resolve(checkout / "drivers/demo.c")
+        self.assertEqual((r["state"], r["index_command"][2]), ("ok", str(workdir / old.name)))
+        shutil.rmtree(other)
+        (checkout / "oe-workdir").unlink()
+
+        # A checkout elsewhere notices when the build it borrows from is updated.
+        distant = self.make_checkout("elsewhere/linux", "6.1.193")
+        self.run_tool("index", old, "--kernel", "--source", distant)
+        r = self.resolve(distant / "drivers/demo.c")
+        self.assertEqual((r["state"], r["index_command"][2]), ("stale", str(new)))
+
         # After another update, the index of the previous version is out of date.
         self.run_tool("index", old, "--kernel")
         r = self.resolve(source)
         self.assertEqual((r["state"], r["index_command"][2]), ("stale", str(new)))
         self.run_tool(*r["index_command"][1:])
         self.assertEqual(self.resolve(source)["state"], "ok")
+
+        # A checkout that is only a link to the build's own tree is that tree.
+        shutil.rmtree(checkout)
+        checkout.symlink_to(kernel, target_is_directory=True)
+        r = self.resolve(checkout / "drivers/demo.c")
+        self.assertNotIn("--source", r["index_command"])
+        self.run_tool(*r["index_command"][1:])
 
     def test_kernel_separate_scope_and_detects_build_changes(self):
         _, user, _, _, _ = self.make_recipe()

@@ -62,13 +62,30 @@ local function display_command(argv)
   end, argv or {}), " ")
 end
 
--- Show one message per build or checkout, which stays until it is dismissed or replaced.
+local visible = {}
+
+local function message_id(info)
+  return table.concat({ "yocto-clangd", owner(info) or "", info.scope or "", info.recipe or "" }, ":")
+end
+
+-- Show one message per recipe or kernel, which stays until it is dismissed, replaced or resolved.
 local function tell(info, message, level, brief)
+  visible[message_id(info)] = not brief or nil
   vim.notify(message, level or vim.log.levels.INFO, {
-    id = "yocto-clangd:" .. (owner(info) or "") .. ":" .. (info.scope or ""),
+    id = message_id(info),
     title = "Yocto clangd",
     timeout = brief and 3000 or false,
   })
+end
+
+local function resolved_message(info)
+  local id = message_id(info)
+  if visible[id] then
+    visible[id] = nil
+    if Snacks then
+      Snacks.notifier.hide(id)
+    end
+  end
 end
 
 local function notice(info)
@@ -175,7 +192,9 @@ function M.attach(buf, resolved)
     return
   end
   local info = resolved or M.resolve(path)
-  if info.state ~= "none" and info.state ~= "ok" then
+  if info.state == "ok" then
+    resolved_message(info)
+  elseif info.state ~= "none" then
     notice(info)
   end
   local usable = info.state == "none" or (info.database_dir and (info.state == "ok" or info.state == "stale"))
@@ -345,7 +364,7 @@ function M.run_index(info)
   args[#args + 1] = "--json"
   indexing[key] = true
   tell(info, "Indexing: " .. display_command(info.index_command))
-  vim.system(args, { text = true }, vim.schedule_wrap(function(result)
+  local started, failure = pcall(vim.system, args, { text = true }, vim.schedule_wrap(function(result)
     indexing[key] = nil
     local ok, report = pcall(vim.json.decode, result.stdout or "", { luanil = { object = true } })
     local published = ok and type(report) == "table"
@@ -389,6 +408,10 @@ function M.run_index(info)
       tell(info, "Index finished", nil, true)
     end
   end))
+  if not started then
+    indexing[key] = nil
+    tell(info, "Yocto index failed: " .. tostring(failure), vim.log.levels.ERROR)
+  end
 end
 
 function M.command()

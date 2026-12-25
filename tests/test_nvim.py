@@ -95,6 +95,11 @@ class EditorInstallTests(Profile):
         self.assertTrue(os.access(self.home / "scripts/yocto-clangd", os.X_OK))
         self.script("nvim", '#!/bin/sh\nprintf "nvim:%s\\n" "$@"\n')
         self.assertEqual(self.run_command(str(self.home / "scripts/vim"), "-R", "a b.c").stdout, "nvim:-R\nnvim:a b.c\n")
+        (self.bin / "nvim").unlink()
+        (self.bin / "nvim").symlink_to(self.home / "scripts/vim")
+        looped = subprocess.run([self.home / "scripts/vim", "--version"], env=self.env, capture_output=True, timeout=20)
+        self.assertNotIn(b"nvim:", looped.stdout)
+        (self.bin / "nvim").unlink()
         self.script("nvim", '#!/bin/sh\nprintf "%s\\n" "NVIM v0.13.0"\n')
         times = {p: (self.home / p).stat().st_mtime_ns for p in files}
         self.assertIn("up to date", self.install().stdout)
@@ -374,6 +379,34 @@ class NeovimTests(Profile):
           labels = nil
           vim.cmd("YoctoIndex!")
           assert(vim.wait(5000, function() return labels end), "! did not ask again")
+          assert(vim.wait(5000, function() return notices[#notices] == "Index finished" end))
+          local system = vim.system
+          for _ = 1, 2 do
+            vim.system = function(argv, ...)
+              if argv[2] == "index" then error("cannot start") end
+              return system(argv, ...)
+            end
+            vim.cmd("YoctoIndex!")
+            assert(notices[#notices]:find("cannot start", 1, true), "a failed start blocked the next one")
+          end
+          vim.system = system
+
+          -- Another recipe's message has its own identity, and goes away once it is resolved.
+          local hidden = {}
+          Snacks = { notifier = { hide = function(id) hidden[#hidden + 1] = id end } }
+          local states = { a = "missing", b = "missing" }
+          yocto.resolve = function(path)
+            local name = path:match("(%w)%.c$")
+            return { state = states[name], build = root, scope = "userspace", recipe = name, database_dir = root .. "/build-db",
+              index_command = { "yocto-clangd", "index", root, "--recipe", name } }
+          end
+          yocto.attach(open("ws/linux/a.c"))
+          local first_id = shown[#shown].id
+          yocto.attach(open("ws/linux/b.c"))
+          assert(shown[#shown].id ~= first_id, "two recipes share one message")
+          states.b = "ok"
+          yocto.attach(vim.api.nvim_get_current_buf())
+          same(hidden, { shown[#shown].id })
         """)
 
     def test_client_scopes_protection_rename_and_index(self):

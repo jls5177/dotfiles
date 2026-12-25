@@ -413,12 +413,14 @@ class NeovimTests(Profile):
           -- A kernel has one index, so choosing another recipe for it replaces the message.
           local recipe = "linux-a"
           yocto.resolve = function()
-            return { state = "missing", build = root, scope = "kernel", recipe = recipe, source = root .. "/ws/linux" }
+            return { state = "missing", build = root, scope = "kernel", recipe = recipe, source = root .. "/ws/linux",
+              index_command = { "yocto-clangd", "index", recipe } }
           end
           yocto.attach(open("ws/linux/k1.c"))
           first_id = shown[#shown].id
           recipe = "linux-b"
           yocto.attach(open("ws/linux/k2.c"))
+          assert(notices[#notices]:find("linux-b", 1, true), notices[#notices])
           same(shown[#shown].id, first_id)
         """)
 

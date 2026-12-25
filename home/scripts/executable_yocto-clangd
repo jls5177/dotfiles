@@ -1481,7 +1481,8 @@ def resolve_checkout(checkout, logical, choose, result, home=None):
             safe, _ = check_drivers(summary, trusted)
             reason = kernel_state(Path(manifest["build"]), manifest, trusted)
             best = best_kernel([layout for layout in kernel_layout(Path(manifest["build"]))
-                                if str(layout[3]) == kernel["root"]],
+                                if str(layout[3]) == kernel["root"]
+                                and (built_version(layout[2]) or ())[:2] == kernel_version(checkout)[:2]],
                                kernel_version(checkout), devtool_workdir(checkout))
             current_object = str(best[2]) if best else kernel["object"]
             if current_object != kernel["object"]:

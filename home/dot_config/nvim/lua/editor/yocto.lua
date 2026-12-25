@@ -65,7 +65,9 @@ end
 local visible = {}
 
 local function message_id(info)
-  return table.concat({ "yocto-clangd", owner(info) or "", info.scope or "", info.recipe or "" }, ":")
+  -- A kernel has one index for each owner, whichever recipe built it.
+  local recipe = info.scope ~= "kernel" and info.recipe or ""
+  return table.concat({ "yocto-clangd", owner(info) or "", info.scope or "", recipe }, ":")
 end
 
 -- Show one message per recipe or kernel, which stays until it is dismissed, replaced or resolved.

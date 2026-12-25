@@ -271,7 +271,8 @@ to install just the editor profile. It prints the package command if tools are
 missing; it never installs packages or needs age. It keeps its own state in
 `~/.local/state/dotfiles-editor` and stops rather than overwriting local editor
 files. If an older install of the full dotfiles is present, it refuses unless you
-add `EDITOR_ALONGSIDE=1`. **Do not run `make unlock` on an editor-only host.** Start with `tmux`,
+add `EDITOR_ALONGSIDE=1`. **Do not run `make unlock` on an editor-only host.** It also adds
+`~/scripts/vim`, which opens Neovim without changing the shell configuration. Start with `tmux`,
 then type `nvim`. With the full dotfiles, `vim` and `$EDITOR` use Neovim when
 it is installed.
 
@@ -301,6 +302,7 @@ check that no Git process is using that path before removing the lock.
 | `gd` / `gr` / `Space c r` | Definition / references / rename |
 | `gd` on a device tree `compatible` string | Open the kernel driver that matches it |
 | `gf` / `Space s b` | Follow an include or class / find BitBake appends |
+| `Space n` / `Space u n` | Show past notifications / hide the ones on screen |
 | `:YoctoIndex` / `:YoctoIndex!` | Index the current recipe or kernel, then restart its clangd / choose a kernel checkout's build again |
 | `Space u f` | Toggle format on save (off initially) |
 | `Space u a` / `Alt-;` / `Alt-l` | Cycle Copilot mode / request or cycle a suggestion / accept |
@@ -352,8 +354,10 @@ valid entry wins, ordered by recipe name, then database path, then entry order.
 For each target, the index uses the devtool `oe-workdir` when present or the
 most recently configured work directory. `resolve` reports staleness for the
 open file's recipe; its `index_command` also refreshes any other stale recipes.
-Kernel commands are generated separately; if several kernel builds are found,
-pass the desired kernel object directory with `--kernel`.
+Kernel commands are generated separately. When updates have left several object
+directories, `--kernel` uses the one that matches the kernel source's version,
+then the newest; pass an object directory as BUILD to choose another. A kernel
+`devtool` checkout has its own index, taken from the build that matches it.
 
 A kernel checkout outside a build has no compile settings of its own. Add
 `--source CHECKOUT` to `--kernel` to index it with the settings of a build of

@@ -20,6 +20,14 @@ STATE = Path(".local/state/dotfiles-editor")
 CONFIG = b"umask: 18\n"
 SAFE_LUA = re.compile(r"(?:[a-z0-9_-]+/)*[a-z0-9_-]+\.lua\Z")
 
+# The full dotfiles alias vim in the shell configuration, which this profile leaves alone. A command also
+# covers $EDITOR and Git.
+VIM = b"""#!/bin/sh
+# Installed by `make editor`: vim opens Neovim. /usr/bin/vim is unchanged.
+command -v nvim >/dev/null 2>&1 && exec nvim "$@"
+exec /usr/bin/vim "$@"
+"""
+
 # Executable(s), minimum version, pacman, Homebrew, apt.
 TOOLS = (
     (("chezmoi",), None, "chezmoi", "chezmoi", None),
@@ -127,6 +135,7 @@ def payload():
         if unsafe_parent(SOURCE.parent, path) or path.is_symlink() or not path.is_file():
             raise ValueError("editor source must be a regular file: " + target)
         yield Path(target), path.read_bytes(), mode
+    yield Path("scripts/vim"), VIM, 0o755
 
 
 def signature(path):
@@ -165,7 +174,7 @@ def apply(home, state, dry_run):
         if not path.is_relative_to(home) or path in known or previous.get("type") != "file":
             continue
         target = path.relative_to(home)
-        if ".." in target.parts or not (target == Path("scripts/yocto-clangd")
+        if ".." in target.parts or not (target in (Path("scripts/yocto-clangd"), Path("scripts/vim"))
                 or any(root in target.parents for root in (Path(".config/nvim"), Path(".config/tmux")))):
             continue
         parent = unsafe_parent(home, path)

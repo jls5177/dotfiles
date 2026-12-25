@@ -323,21 +323,41 @@ def workspace_builds(path):
     return []
 
 
-def kernel_choices(checkout, logical, every):
-    """Return (whether there are builds, the kernel builds whose settings suit checkout, best first)."""
-    builds = list(dict.fromkeys(workspace_builds(logical) + workspace_builds(checkout)))
+def best_kernel(layouts, version, first=None):
+    """Choose among object directories: the one in first, then the same version, then the newest."""
+    def rank(layout):
+        config = metadata(layout[2] / ".config")
+        return (first is None or layout[1].resolve() != first, built_version(layout[2]) != version,
+                -config[1] if config else 0, str(layout[2]))
+
+    return min(layouts, key=rank, default=None)
+
+
+def kernel_choices(checkout, logical, every, home=None):
+    """Return (whether there are builds, the kernel builds whose settings suit checkout, best first).
+
+    home is the build that a devtool checkout belongs to.
+    """
+    builds = list(dict.fromkeys(([home] if home else []) + workspace_builds(logical) + workspace_builds(checkout)))
     version = kernel_version(checkout)
-    layouts = [(build, layout) for build in builds for layout in kernel_layout(build)]
-    # Stable updates keep the same configuration and headers, so compare only the first two numbers.
-    layouts = [(build, layout) for build, layout in layouts
-               if (built_version(layout[2]) or ())[:2] == version[:2]]
+    link = checkout / "oe-workdir"
+    workdir = link.resolve() if link.is_symlink() else None
+    layouts = []
+    for build in builds:
+        # Stable updates keep the same configuration and headers, so compare only the first two numbers.
+        trees = {}
+        for layout in kernel_layout(build):
+            if (built_version(layout[2]) or ())[:2] == version[:2]:
+                trees.setdefault(layout[3], []).append(layout)
+        layouts += [(build, best_kernel(group, version, workdir)) for group in trees.values()]
     try:
         remotes = (checkout / ".git/config").read_text(encoding="utf-8", errors="replace")
     except OSError:
         remotes = ""
     # A build that uses this very tree, or that it was cloned from, is certainly the right one.
-    related = {str(layout[2]) for _, layout in layouts
-               if layout[3].resolve() == checkout or re.search(rf"= {re.escape(str(layout[3]))}/?$", remotes, re.M)}
+    related = {str(layout[2]) for build, layout in layouts
+               if build == home or layout[3].resolve() == checkout
+               or re.search(rf"= {re.escape(str(layout[3]))}/?$", remotes, re.M)}
     choices = [{"build": str(build), "object": str(layout[2]), "recipe": layout[0],
                 "kernel": dotted(built_version(layout[2]))} for build, layout in layouts
                if every or not related or str(layout[2]) in related]
@@ -1265,7 +1285,8 @@ def index(args):
         source = kernel_checkout(absolute(args.source).resolve())
         if not source:
             raise Problem(f"not a kernel checkout: {args.source}")
-        if file_build(source)[0]:
+        owner = file_build(source)[0]
+        if owner and work_location(owner, source)[0]:
             raise Problem(f"{source} already belongs to a build; leave out --source")
     cache = build_cache(source or build)
     if build_for(cache.resolve()) or under(cache.resolve(), build) or source and under(cache.resolve(), source):
@@ -1278,11 +1299,13 @@ def index(args):
         if not layouts:
             raise Problem("no built kernel object directory with .config and a compile command generator")
         requested = absolute(args.build).resolve()
-        matching = [item for item in layouts if under(requested, item[2]) or under(requested, item[3])]
-        if len(matching or layouts) != 1:
+        matching = ([item for item in layouts if under(requested, item[2])]
+                    or [item for item in layouts if under(requested, item[3])] or layouts)
+        if len({item[3] for item in matching}) != 1:
             raise Problem("multiple kernel builds found; pass one object directory as BUILD: "
-                          + ", ".join(str(item[2]) for item in layouts))
-        layout = (matching or layouts)[0]
+                          + ", ".join(str(item[2]) for item in matching))
+        # Object directories of earlier versions stay behind when a kernel recipe is updated.
+        layout = best_kernel(matching, kernel_version(source or matching[0][3]))
         built = built_version(layout[2]) if source else None
         if source and (built or ())[:2] != kernel_version(source)[:2]:
             raise Problem(f"the build has Linux {dotted(built or ('unknown',))}, "
@@ -1437,8 +1460,8 @@ def resolve(args):
     return 0
 
 
-def resolve_checkout(checkout, logical, choose, result):
-    """Describe a kernel checkout outside any build, which borrows the settings of one."""
+def resolve_checkout(checkout, logical, choose, result, home=None):
+    """Describe a kernel checkout, which borrows the settings of a build: home, for a devtool checkout."""
     result.update(source=str(checkout), kernel_root=str(checkout))
     if any((checkout / name).is_file() for name in (DATABASE, "build/" + DATABASE)):
         # The checkout has its own compile commands, so clangd needs no help.
@@ -1453,14 +1476,22 @@ def resolve_checkout(checkout, logical, choose, result):
             trusted = {}
             safe, _ = check_drivers(summary, trusted)
             reason = kernel_state(Path(manifest["build"]), manifest, trusted)
+            current_object = kernel["object"]
+            for choice in kernel_choices(checkout, logical, True, home)[1]:
+                if choice["build"] == manifest["build"] and choice["object"] != current_object:
+                    current_object = choice["object"]
+                    reason = "The build's current kernel is not the one that was indexed."
+                    break
+                if choice["object"] == current_object:
+                    break
             result.update(build=manifest["build"], scope="kernel", recipe=name, recipe_root=str(checkout),
                           state="stale" if reason else "ok", reason=reason,
                           database_dir=str(directory), query_drivers=sorted(safe),
-                          index_command=["yocto-clangd", "index", kernel["object"], "--kernel",
+                          index_command=["yocto-clangd", "index", current_object, "--kernel",
                                          "--source", str(checkout)])
             return
         reason = "This checkout and the build it was indexed with are now different kernel versions."
-    has_builds, choices = kernel_choices(checkout, logical, choose)
+    has_builds, choices = kernel_choices(checkout, logical, choose, home)
     if not has_builds:
         result["reason"] = ("No Yocto build next to this kernel checkout. To use one from elsewhere, run: "
                             f"yocto-clangd index BUILD --kernel --source {shlex.quote(str(checkout))}")
@@ -1491,6 +1522,10 @@ def resolve_file(args, result):
     result["protected"] = protected
     if scope is None:
         return
+    if scope == "kernel" and in_checkout and kernel_checkout(root) == root:
+        # It is not necessarily the tree that the build's kernel was compiled from.
+        resolve_checkout(root, root, args.choices, result, build)
+        return
     kernel_root = live_kernel_root(build, real, scope, root)
     result.update(build=str(build), scope=scope, recipe=name, kernel_root=kernel_root,
                   recipe_root=str(root) if root else None)
@@ -1501,20 +1536,15 @@ def resolve_file(args, result):
     if scope == "kernel":
         if kernel_root and not in_checkout:
             result["recipe_root"] = kernel_root
-        if manifest and manifest["files"]:
-            obj = Path(manifest["kernel"]["object"])
-            if (under(real, obj) or under(path, obj)
-                    or kernel_root == manifest["kernel"]["root"]):
-                if obj.is_dir():
-                    result["index_command"][2] = str(obj)
-        elif kernel_root:
-            layouts = kernel_layout(build)
-            matches = [item for item in layouts if str(item[3]) == kernel_root
-                       or under(real, item[2]) or under(path, item[2])]
-            if len(matches) == 1:
-                result["recipe"] = matches[0][0]
-                if len(layouts) > 1:
-                    result["index_command"][2] = str(matches[0][2])
+        layouts = kernel_layout(build)
+        best = next((item for item in layouts if under(real, item[2]) or under(path, item[2])), None)
+        if not best and kernel_root:
+            best = best_kernel([item for item in layouts if str(item[3]) == kernel_root],
+                               kernel_version(Path(kernel_root)))
+        if best:
+            result["recipe"] = best[0]
+            if len(layouts) > 1:
+                result["index_command"][2] = str(best[2])
     if not manifest or not manifest["files"]:
         result.update(state="missing", reason=f"No cached {scope} compilation database.")
         return
@@ -1536,6 +1566,8 @@ def resolve_file(args, result):
         if name is None:
             result["recipe"] = next(iter(recipes))
         reason = kernel_state(build, manifest, trusted)
+        if best and str(best[2]) != inputs["object"] and str(best[3]) == inputs["root"]:
+            reason = "The build's current kernel is not the one that was indexed."
     else:
         work = discover_work(build, recipes.keys())
         reasons = {recipe: recipe_state(build, recipe, summary, work.get(recipe, []),

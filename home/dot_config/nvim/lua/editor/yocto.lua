@@ -62,6 +62,15 @@ local function display_command(argv)
   end, argv or {}), " ")
 end
 
+-- Show one message per build or checkout, which stays until it is dismissed or replaced.
+local function tell(info, message, level, brief)
+  vim.notify(message, level or vim.log.levels.INFO, {
+    id = "yocto-clangd:" .. (owner(info) or "") .. ":" .. (info.scope or ""),
+    title = "Yocto clangd",
+    timeout = brief and 3000 or false,
+  })
+end
+
 local function notice(info)
   local command = display_command(info.index_command)
   local subject = info.state == "stale" and info.database_dir or command
@@ -70,13 +79,14 @@ local function notice(info)
     return
   end
   notified[key] = true
-  local status = "Yocto clangd: " .. info.state .. (info.reason and " — " .. info.reason or "")
+  local titles = { missing = "No index yet", unindexed = "Not in the index", stale = "Index is out of date" }
+  local status = (titles[info.state] or info.state) .. (info.reason and ": " .. info.reason or "")
   if command ~= "" then
     status = status .. "\nRun :YoctoIndex or " .. command
   elseif #(info.choices or {}) > 0 then
     status = status .. "\nRun :YoctoIndex to choose a build."
   end
-  vim.notify(status, vim.log.levels.WARN)
+  tell(info, status .. "\n(Space u n hides this; Space n shows past messages)", vim.log.levels.WARN)
 end
 
 local function command(config, info, binary)
@@ -334,7 +344,7 @@ function M.run_index(info)
   end
   args[#args + 1] = "--json"
   indexing[key] = true
-  vim.notify("Yocto clangd: running " .. display_command(info.index_command))
+  tell(info, "Indexing: " .. display_command(info.index_command))
   vim.system(args, { text = true }, vim.schedule_wrap(function(result)
     indexing[key] = nil
     local ok, report = pcall(vim.json.decode, result.stdout or "", { luanil = { object = true } })
@@ -352,9 +362,9 @@ function M.run_index(info)
         table.sort(reasons)
         details = #reasons > 0 and table.concat(reasons, "\n") or ("exit status " .. result.code)
       end
-      vim.notify("Yocto index failed: " .. details, vim.log.levels.ERROR)
+      tell(info, "Yocto index failed: " .. details, vim.log.levels.ERROR)
     elseif details ~= "" then
-      vim.notify(details, vim.log.levels.WARN)
+      vim.notify(details, vim.log.levels.WARN, { title = "Yocto clangd" })
     end
     if result.code ~= 0 and not published then
       return
@@ -376,7 +386,7 @@ function M.run_index(info)
       end
     end
     if result.code == 0 then
-      vim.notify("Yocto clangd: index finished")
+      tell(info, "Index finished", nil, true)
     end
   end))
 end

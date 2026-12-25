@@ -87,12 +87,15 @@ class EditorInstallTests(Profile):
         self.assertEqual(list(self.home.iterdir()), [])
         self.install()
         files = {p.relative_to(self.home).as_posix() for p in self.home.rglob("*") if p.is_file()}
-        self.assertEqual({p for p in files if p.startswith("scripts/")}, {"scripts/yocto-clangd"})
+        self.assertEqual({p for p in files if p.startswith("scripts/")}, {"scripts/yocto-clangd", "scripts/vim"})
         self.assertTrue(all(p.startswith((".config/nvim/", ".config/tmux/", ".local/state/dotfiles-editor/", "scripts/"))
                             for p in files))
         lock = self.home / ".config/nvim/lazy-lock.json"
         self.assertFalse(lock.stat().st_mode & 0o222)
         self.assertTrue(os.access(self.home / "scripts/yocto-clangd", os.X_OK))
+        self.script("nvim", '#!/bin/sh\nprintf "nvim:%s\\n" "$@"\n')
+        self.assertEqual(self.run_command(str(self.home / "scripts/vim"), "-R", "a b.c").stdout, "nvim:-R\nnvim:a b.c\n")
+        self.script("nvim", '#!/bin/sh\nprintf "%s\\n" "NVIM v0.13.0"\n')
         times = {p: (self.home / p).stat().st_mtime_ns for p in files}
         self.assertIn("up to date", self.install().stdout)
         self.assertEqual(times, {p: (self.home / p).stat().st_mtime_ns for p in files})
@@ -329,8 +332,11 @@ class NeovimTests(Profile):
                     out.flush()
         """)
         self.lua("""
-          local notices, labels = {}, nil
-          vim.notify = function(message) notices[#notices + 1] = message end
+          local notices, shown, labels = {}, {}, nil
+          vim.notify = function(message, _, opts)
+            notices[#notices + 1] = message
+            shown[#shown + 1] = opts or {}
+          end
           vim.ui.select = function(items, opts, done)
             labels = vim.tbl_map(opts.format_item, items)
             done(items[2])
@@ -348,9 +354,13 @@ class NeovimTests(Profile):
           local buf = open("ws/linux/a.c")
           assert(vim.wait(5000, function() return #notices > 0 end))
           assert(notices[#notices]:find("choose a build", 1, true), notices[#notices])
+          same(shown[#shown].timeout, false)
+          local id = shown[#shown].id
           assert(not client(buf), "clangd started without any settings")
           vim.cmd("YoctoIndex")
           assert(vim.wait(5000, function() return client(buf) end), vim.inspect(notices))
+          assert(vim.wait(5000, function() return notices[#notices] == "Index finished" end), vim.inspect(notices))
+          same({ shown[#shown].id, shown[#shown].timeout }, { id, 3000 })
           same(labels, { "one  (Linux 6.1.51, linux-demo)", "two  (Linux 6.1.99, linux-demo)" })
           local index = vim.tbl_filter(function(call) return call[1] == "index" end, calls())
           same(index, { { "index", "/b/two/obj", "--kernel", "--source", root .. "/ws/linux", "--json" } })

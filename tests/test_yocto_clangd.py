@@ -482,6 +482,46 @@ Path(a.o).write_text(json.dumps(entries))
         write(own / "compile_commands.json", "[]")
         self.assertEqual(self.resolve(own / "drivers/demo.c")["state"], "none")
 
+    def test_kernel_picks_the_object_directory_for_each_tree(self):
+        """A recipe update leaves the old object directory; a devtool checkout can still match it."""
+        old, _, source, _ = self.make_kernel()
+        kernel = source.parents[1]
+        generator = kernel / "scripts/clang-tools/gen_compile_commands.py"
+        write(old / "include/config/kernel.release", "6.1.51-old\n")
+        os.utime(old / ".config", (2_000_000_000, 2_000_000_000))
+        work = old.parent.with_name("2.0")
+        shutil.copytree(old.parent, work, symlinks=True)
+        new = work / old.name
+        write(new / "include/config/kernel.release", "6.1.193-new\n")
+        os.utime(new / ".config", (1_000_000_000, 1_000_000_000))
+        text = generator.read_text().replace(f"assert a.path == a.d == {str(old)!r}", "assert a.path == a.d")
+        write(generator, text.replace(str(old.parent), "@@").replace("'@@", "a.d + '/..").replace("@@", str(new.parent)))
+        self.set_version(kernel, "6.1.193")
+        checkout = self.make_checkout("workspace one/build/qemuarm64/workspace/sources/linux-demo", "6.1.51")
+
+        r = self.resolve(source)
+        self.assertEqual(r["index_command"][1:], ["index", str(new), "--kernel"])
+        self.run_tool("index", self.build, "--kernel")
+        r = self.resolve(source)
+        self.assertEqual((r["state"], self.read_scope(r)[0]["directory"]), ("ok", str(new)))
+
+        r = self.resolve(checkout / "drivers/demo.c")
+        self.assertEqual((r["state"], r["source"], r["protected"]), ("missing", str(checkout), False))
+        self.assertEqual(r["index_command"][2], str(old))
+        self.run_tool(*r["index_command"][1:])
+        r = self.resolve(checkout / "drivers/demo.c")
+        entry, = self.read_scope(r)
+        self.assertEqual((r["state"], entry["file"], entry["directory"]),
+                         ("ok", str(checkout / "drivers/demo.c"), str(old)))
+        self.assertEqual(self.resolve(source)["state"], "ok", "the two indexes replaced each other")
+
+        # After another update, the index of the previous version is out of date.
+        self.run_tool("index", old, "--kernel")
+        r = self.resolve(source)
+        self.assertEqual((r["state"], r["index_command"][2]), ("stale", str(new)))
+        self.run_tool(*r["index_command"][1:])
+        self.assertEqual(self.resolve(source)["state"], "ok")
+
     def test_kernel_separate_scope_and_detects_build_changes(self):
         _, user, _, _, _ = self.make_recipe()
         obj, cmd, source, header = self.make_kernel()
